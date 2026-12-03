@@ -32,6 +32,12 @@ export class StreamPanel {
   private stats: StatsOverlay
   private input: InputController
   private canvas: HTMLCanvasElement
+  private tokenGate: HTMLElement
+
+  private tokenDraft = ''
+  private sessionToken = ''
+  private authenticated = false
+  private connectError: string | null = null
 
   private displays: DisplayInfo[] = []
   private selectedDisplayId = 0
@@ -52,6 +58,7 @@ export class StreamPanel {
 
     this.transport = new Transport()
     this.canvas = el('canvas') as HTMLCanvasElement
+    this.tokenGate = el('div', { class: 'token-gate' })
     this.decoder = new Decoder(this.canvas)
     this.stats = new StatsOverlay()
     this.input = new InputController((msg) => {
@@ -67,7 +74,6 @@ export class StreamPanel {
     this.decoder.onFirstFrame = () => this.stats.show()
 
     this.render()
-    void this.connect()
   }
 
   private render(): void {
@@ -88,8 +94,64 @@ export class StreamPanel {
     this.root.append(toolbar)
 
     const container = el('div', { class: 'canvas-container' })
-    container.append(this.canvas, this.stats.el)
+    container.append(this.canvas, this.stats.el, this.tokenGate)
     this.root.append(container)
+    this.renderTokenGate()
+  }
+
+  private renderTokenGate(): void {
+    this.tokenGate.innerHTML = ''
+    if (this.authenticated) {
+      this.tokenGate.classList.add('hidden')
+      return
+    }
+    this.tokenGate.classList.remove('hidden')
+
+    const form = el('form', { class: 'token-form' })
+    const title = el('h2', { text: 'Enter viewer token' })
+    const hint = el('p', {
+      class: 'token-hint',
+      text: 'Shown on the agent by distance-agent --print-token. It is kept only in memory for this viewing session.'
+    })
+    const input = el('input', {
+      type: 'password',
+      placeholder: 'Viewer token',
+      autocomplete: 'off'
+    }) as HTMLInputElement
+    input.required = true
+    input.value = this.tokenDraft
+    input.disabled = this.connecting
+    input.addEventListener('input', () => {
+      this.tokenDraft = input.value
+    })
+
+    const submit = el('button', { type: 'submit', text: this.connecting ? 'Connecting\u2026' : 'Connect' }) as HTMLButtonElement
+    submit.disabled = this.connecting
+
+    form.append(title, hint, input)
+    if (this.connectError) {
+      form.append(el('p', { class: 'token-error', text: this.connectError }))
+    }
+    form.append(submit)
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      const token = input.value.trim()
+      if (!token) {
+        input.setCustomValidity('A viewer token is required')
+        input.reportValidity()
+        return
+      }
+      input.setCustomValidity('')
+      this.tokenDraft = input.value
+      this.sessionToken = token
+      this.connectError = null
+      this.attempt = 0
+      this.renderTokenGate()
+      void this.connect()
+    })
+
+    this.tokenGate.append(form)
+    if (!this.connecting) input.focus()
   }
 
   private updateToolbar(): void {
@@ -154,19 +216,22 @@ export class StreamPanel {
   }
 
   private async connect(): Promise<void> {
-    if (this.destroyed || this.connecting || this.reconnectTimer !== undefined) return
+    if (this.destroyed || this.connecting || this.reconnectTimer !== undefined || !this.sessionToken) return
     this.connecting = true
+    this.renderTokenGate()
     this.cbs.onStatusChange(this.attempt > 0 ? 'reconnecting' : 'connecting')
 
     const fingerprints = this.activeFingerprints()
     if (fingerprints.length === 0 && !this.config.trustedCert) {
       this.connecting = false
+      this.connectError = 'No certificate fingerprint is configured for this connection.'
       this.cbs.onError('No fingerprint configured, and this connection is not marked as using a trusted certificate')
       this.cbs.onStatusChange('disconnected')
+      this.renderTokenGate()
       return
     }
 
-    const url = wtUrl(this.config.host, this.config.port, this.config.token)
+    const url = wtUrl(this.config.host, this.config.port, this.sessionToken)
     debugLog('Connecting to', wtUrl(this.config.host, this.config.port), fingerprints.length ? `(${fingerprints.length} pinned fingerprint(s))` : '(trusted certificate)')
     try {
       await this.transport.connect({ url, fingerprints })
@@ -176,6 +241,9 @@ export class StreamPanel {
         return
       }
       this.attempt = 0
+      this.authenticated = true
+      this.connectError = null
+      this.renderTokenGate()
       this.cbs.onStatusChange('connected')
       // The agent pushes `displays` unprompted right after connecting; this
       // request is a fallback for agents that do not (or when the push failed).
@@ -184,6 +252,13 @@ export class StreamPanel {
       this.connecting = false
       const msg = `Connection failed: ${(e as Error).message}`
       debugLog(msg)
+      if (!this.authenticated) {
+        this.transport.close()
+        this.connectError = 'Connection failed. Check the viewer token, host, port and certificate fingerprint, then try again.'
+        this.cbs.onStatusChange('disconnected')
+        this.renderTokenGate()
+        return
+      }
       this.scheduleReconnect(msg)
     }
   }
@@ -213,6 +288,9 @@ export class StreamPanel {
       debugLog('Giving up after', this.attempt, 'reconnect attempts')
       this.cbs.onError(`${reason} \u2014 gave up after ${this.attempt} reconnect attempts`)
       this.cbs.onStatusChange('disconnected')
+      this.authenticated = false
+      this.connectError = 'Connection lost after repeated reconnect attempts. Check the viewer token and agent, then try again.'
+      this.renderTokenGate()
       toast('Connection lost \u2014 reconnect attempts exhausted', 'err')
       return
     }

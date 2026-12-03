@@ -12,14 +12,31 @@ const MAX_FINGERPRINTS = 4
 export function loadConnections(): ConnectionConfig[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    return raw ? JSON.parse(raw) : []
+    const parsed = raw ? JSON.parse(raw) : []
+    if (!Array.isArray(parsed)) return []
+
+    let scrubbedToken = false
+    const conns = parsed.map(conn => {
+      if (!conn || typeof conn !== 'object' || !('token' in conn)) return conn as ConnectionConfig
+      scrubbedToken = true
+      const copy = { ...conn } as Record<string, unknown>
+      delete copy.token
+      return copy as unknown as ConnectionConfig
+    })
+    if (scrubbedToken) saveConnections(conns)
+    return conns
   } catch {
     return []
   }
 }
 
 export function saveConnections(conns: ConnectionConfig[]): void {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(conns))
+  const withoutTokens = conns.map(conn => {
+    const copy = { ...conn } as Record<string, unknown>
+    delete copy.token
+    return copy as unknown as ConnectionConfig
+  })
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(withoutTokens))
 }
 
 export interface AppendResult {
@@ -158,12 +175,10 @@ export class Sidebar {
     const portInput = el('input', { type: 'number', placeholder: 'Port' }) as HTMLInputElement
     portInput.value = '52020'
 
-    const tokenInput = el('input', {
-      type: 'password',
-      placeholder: 'Viewer token (distance-agent --print-token)',
-      autocomplete: 'off'
-    }) as HTMLInputElement
-    tokenInput.required = true
+    const tokenHint = el('p', {
+      class: 'form-hint',
+      text: 'The viewer token is asked for when connecting and is never saved with the host.'
+    })
 
     const fpRow = el('div', { class: 'form-row' })
     const fpInput = el('input', { type: 'text', placeholder: 'SHA-256 Fingerprint (64 hex chars)' }) as HTMLInputElement
@@ -197,17 +212,16 @@ export class Sidebar {
     })
     actions.append(saveBtn, cancelBtn)
 
-    form.append(nameInput, hostInput, portInput, tokenInput, trustedRow, trustedHint, fpRow, actions)
+    form.append(nameInput, hostInput, portInput, tokenHint, trustedRow, trustedHint, fpRow, actions)
     form.addEventListener('submit', (e) => {
       e.preventDefault()
       const name = nameInput.value.trim()
       const host = hostInput.value.trim()
       const port = parseInt(portInput.value, 10) || 52020
-      const token = tokenInput.value.trim()
       const trustedCert = trustedBox.checked
       const fp = normalizeFingerprint(fpInput.value)
       fpInput.setCustomValidity('')
-      if (!name || !host || !token) return
+      if (!name || !host) return
       // Without trusted-cert mode the fingerprint is mandatory: pinning is the
       // only way to reach the agent's self-signed cert, and saving an empty list
       // would produce a connection that StreamPanel.connect always rejects.
@@ -226,7 +240,6 @@ export class Sidebar {
         host,
         port,
         fingerprints: trustedCert ? [] : [fp],
-        token,
         trustedCert
       }
       this.cbs.onAdd(config)

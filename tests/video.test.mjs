@@ -14,6 +14,7 @@ registerHooks({
 })
 const { StreamPanel } = await import('../src/ui/stream.ts')
 const { Transport } = await import('../src/transport.ts')
+const { loadConnections, saveConnections } = await import('../src/ui/sidebar.ts')
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -201,6 +202,35 @@ test('start resets before sending; late started preserves the IDR and reset wait
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
+  }
+})
+
+test('viewer tokens are scrubbed from saved and legacy connections', () => {
+  const previousStorage = globalThis.localStorage
+  let stored = null
+  globalThis.localStorage = {
+    getItem: () => stored,
+    setItem: (_key, value) => { stored = value }
+  }
+  const conn = {
+    id: 'id',
+    name: 'Host',
+    host: 'example.com',
+    port: 52020,
+    fingerprints: ['a'.repeat(64)]
+  }
+  try {
+    saveConnections([{ ...conn, token: 'session-secret' }])
+    assert.equal(stored.includes('session-secret'), false)
+    assert.equal(JSON.parse(stored)[0].token, undefined)
+
+    stored = JSON.stringify([{ ...conn, token: 'legacy-secret' }])
+    const loaded = loadConnections()
+    assert.equal(loaded[0].token, undefined)
+    assert.equal(stored.includes('legacy-secret'), false)
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = previousStorage
   }
 })
 

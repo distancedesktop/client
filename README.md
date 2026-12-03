@@ -23,9 +23,11 @@ SHA-256 certificate fingerprint the agent prints on startup.
 Every connection also needs the agent's **viewer token**: the agent refuses
 viewers without it. Show it on the agent machine with
 `distance-agent --print-token`. The client sends it as `?token=` on the
-WebTransport URL (browsers cannot set headers on a WebTransport CONNECT) and
-stores it with the connection in this browser's local storage. Connections
-saved before this change have no token and are refused until re-added.
+WebTransport URL (browsers cannot set headers on a WebTransport CONNECT). The
+token is entered each time a connection is opened and is kept only in memory
+for that viewing session; it is never saved with the host in local storage.
+Installations with tokens saved by an older client scrub them from local
+storage on the next load.
 
 Tick **Trusted certificate** and leave the fingerprint blank only when the agent
 presents a **CA-trusted** certificate — served through a reverse proxy, or run

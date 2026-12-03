@@ -23,7 +23,6 @@ const sidebar = new Sidebar(sidebarEl, {
     activeId = config.id
     placeholderEl.classList.add('hidden')
     streamPanelEl.classList.remove('hidden')
-    sidebar.updateStatus(config.id, 'connecting')
     activePanel = new StreamPanel(streamPanelEl, config, {
       onStatusChange(status: string) {
         sidebar.updateStatus(config.id, status)
