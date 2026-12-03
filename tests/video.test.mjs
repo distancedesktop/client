@@ -14,6 +14,8 @@ registerHooks({
 })
 const { StreamPanel } = await import('../src/ui/stream.ts')
 const { Transport } = await import('../src/transport.ts')
+const { loadConnections, saveConnections, appendFingerprint } = await import('../src/ui/sidebar.ts')
+const { getDebugLogs } = await import('../src/util.ts')
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -204,6 +206,41 @@ test('start resets before sending; late started preserves the IDR and reset wait
   }
 })
 
+test('viewer tokens are scrubbed from new and legacy saved connections', () => {
+  const previousStorage = globalThis.localStorage
+  let stored = null
+  let writes = 0
+  globalThis.localStorage = {
+    getItem: () => stored,
+    setItem: (_key, value) => { stored = value; writes++ }
+  }
+  const conn = { id: 'id', name: 'Host', host: 'example.com', port: 52020, fingerprints: ['a'.repeat(64)] }
+  try {
+    saveConnections([{ ...conn, token: 'session-secret' }])
+    assert.equal(stored.includes('session-secret'), false)
+    assert.deepEqual(JSON.parse(stored), [conn])
+
+    stored = JSON.stringify([{ ...conn, token: 'legacy-secret' }, { ...conn, id: 'other' }])
+    const loaded = loadConnections()
+    assert.ok(loaded.every(c => !('token' in c)), 'loaded configs carry no token')
+    assert.equal(stored.includes('legacy-secret'), false, 'legacy token is scrubbed from storage on load')
+    assert.deepEqual(JSON.parse(stored), [conn, { ...conn, id: 'other' }])
+
+    writes = 0
+    loadConnections()
+    assert.equal(writes, 0, 'token-free storage is not rewritten on load')
+
+    // Fingerprint rotation caching rewrites the entry and must not bring a token back.
+    stored = JSON.stringify([{ ...conn, token: 'legacy-secret' }])
+    assert.equal(appendFingerprint('id', 'B'.repeat(64)).changed, true)
+    assert.equal(stored.includes('legacy-secret'), false)
+    assert.deepEqual(JSON.parse(stored)[0].fingerprints, ['b'.repeat(64), 'a'.repeat(64)])
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = previousStorage
+  }
+})
+
 test('transport close is harmless when empty, active or already closed', async () => {
   const t = new Transport()
   assert.doesNotThrow(() => t.close())
@@ -271,42 +308,269 @@ test('transport.closed rejection and close during its notification do not leak r
   }
 })
 
+// Just enough DOM for StreamPanel's session controls.
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag
+    this.children = []
+    this.attributes = {}
+    this.dataset = {}
+    this.style = {}
+    this.className = ''
+    this._text = undefined
+  }
+  get textContent() {
+    return this._text ?? this.children.map(c => typeof c === 'string' ? c : c.textContent).join('')
+  }
+  set textContent(v) {
+    this._text = v
+    this.children = []
+  }
+  set innerHTML(_v) { this.children = [] }
+  append(...nodes) {
+    this._text = undefined
+    this.children.push(...nodes)
+  }
+  replaceChildren(...nodes) {
+    this._text = undefined
+    this.children = nodes
+  }
+  setAttribute(k, v) { this.attributes[k] = v }
+  getAttribute(k) { return this.attributes[k] ?? null }
+  addEventListener() {}
+  contains() { return false }
+}
+
+function walk(node, out = []) {
+  if (node instanceof FakeElement) {
+    out.push(node)
+    node.children.forEach(c => walk(c, out))
+  }
+  return out
+}
+
 test('FPS updates refresh the streaming label without replacing Stop or input controls', () => {
   const previousDocument = globalThis.document
-  const toolbar = { children: [], append(...nodes) { this.children.push(...nodes) } }
   globalThis.document = {
-    createElement: () => ({ addEventListener() {} })
+    createElement: tag => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
+    fullscreenElement: null,
+    activeElement: null
   }
   const panel = Object.create(StreamPanel.prototype)
   const updates = []
-  const input = {}
   Object.assign(panel, {
     streaming: true,
+    live: true,
+    inputEnabled: true,
+    status: 'streaming',
+    displays: [{ id: 0, width: 1920, height: 1080, x: 0, y: 0, refresh_rate: 60 }],
+    selectedDisplayId: 0,
+    config: { id: 'c', name: 'Desk', host: 'desk', port: 52020, fingerprints: [] },
+    cbs: {},
     decoder: { currentFps: 0 },
-    stats: { update: value => updates.push(value) },
-    inputToggle: () => input,
-    root: { querySelector: selector => selector === '#stream-toolbar'
-      ? toolbar : toolbar.children.find(node => node.className === 'stream-status') }
+    stats: { update: value => updates.push(value), isVisible: true },
+    stateLabel: new FakeElement('span'),
+    metaLabel: new FakeElement('span'),
+    body: new FakeElement('div'),
+    controls: new FakeElement('div')
   })
   try {
-    panel.updateToolbar()
-    const [status, toggle, stop] = toolbar.children
-    assert.equal(status.textContent, 'Streaming (0 fps)')
+    panel.renderControls()
+    const controls = [...panel.body.children]
+    const nodes = walk(panel.body)
+    const stop = nodes.find(n => n.tagName === 'button' && n.textContent === 'Stop')
+    const input = nodes.find(n => n.tagName === 'label' && n.textContent === 'Control input')
+    assert.ok(stop, 'Stop is rendered while streaming')
+    assert.ok(input, 'the input toggle is rendered while streaming')
+    assert.equal(panel.stateLabel.textContent, 'Streaming')
+    assert.equal(panel.metaLabel.textContent, '0 fps')
     for (const fps of [60, 59, 0]) {
       panel.updateFps(fps)
-      assert.equal(status.textContent, `Streaming (${fps} fps)`)
+      assert.equal(panel.metaLabel.textContent, `${fps} fps`)
       assert.deepEqual(updates.at(-1), { fps })
-      assert.equal(toolbar.children[1], toggle)
-      assert.equal(toolbar.children[2], stop)
+      assert.ok(panel.body.children.length === controls.length && panel.body.children.every((c, i) => c === controls[i]),
+        'controls are not rebuilt on an fps tick')
+      assert.ok(walk(panel.body).includes(stop) && walk(panel.body).includes(input))
     }
-    assert.equal(toggle, input)
-    assert.equal(stop.textContent, 'Stop')
     panel.streaming = false
     panel.updateFps(30)
-    assert.equal(status.textContent, 'Streaming (0 fps)')
-    toolbar.children = []
-    panel.streaming = true
-    assert.doesNotThrow(() => panel.updateFps(60))
+    assert.equal(panel.metaLabel.textContent, '0 fps')
+    assert.deepEqual(updates.at(-1), { fps: 30 })
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
+// A StreamPanel with a scripted transport, for the token gate's state machine.
+function gatedPanel(connect) {
+  const panel = Object.create(StreamPanel.prototype)
+  const statuses = []
+  Object.assign(panel, {
+    config: { id: 'c', name: 'Desk', host: 'desk.local', port: 52020, fingerprints: ['a'.repeat(64)] },
+    cbs: { onStatusChange: status => statuses.push(status), onError() {} },
+    transport: { connect, close() {}, listDisplays() {} },
+    decoder: { reset() {} },
+    input: { detach() {} },
+    updateToolbar() {},
+    status: 'connecting',
+    attempt: 0,
+    connecting: false,
+    destroyed: false,
+    reconnectTimer: undefined,
+    tokenDraft: '',
+    sessionToken: '',
+    gate: 'enter',
+    authenticated: false,
+    everConnected: false,
+    lastError: '',
+    streaming: false,
+    live: false,
+    displays: []
+  })
+  return { panel, statuses }
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+test('token gate: no connect before a token, first failure keeps the draft, reconnects reuse the in-memory token', async () => {
+  const previousWindow = globalThis.window
+  const previousDebug = console.debug
+  const timers = []
+  globalThis.window = { setTimeout: fn => timers.push(fn), clearTimeout() {} }
+  console.debug = () => {}
+  const urls = []
+  let refuse = true
+  const { panel, statuses } = gatedPanel(async ({ url }) => {
+    urls.push(url)
+    if (refuse) throw new Error('Opening handshake failed.')
+  })
+  try {
+    await panel.connect()
+    assert.deepEqual(statuses, ['token'], 'opening a session asks for the token')
+    assert.equal(urls.length, 0, 'nothing touches the network before the gate is submitted')
+
+    panel.submitToken(' wrong-token ')
+    await tick()
+    assert.equal(new URL(urls[0]).searchParams.get('token'), 'wrong-token')
+    assert.deepEqual(statuses.slice(1), ['connecting', 'token'])
+    assert.equal(panel.gate, 'failed')
+    assert.equal(panel.tokenDraft, ' wrong-token ', 'the draft survives a failed first connect')
+    assert.equal(panel.lastError, 'Opening handshake failed.')
+    assert.equal(timers.length, 0, 'a first-connect failure does not enter the reconnect loop')
+    assert.equal(urls.length, 1)
+
+    refuse = false
+    panel.submitToken('right-token')
+    await tick()
+    assert.equal(statuses.at(-1), 'connected')
+    assert.equal(panel.authenticated, true)
+
+    // A drop after the token worked reconnects with it, without the gate.
+    refuse = true
+    panel.handleMessage({ type: 'stream-ended' })
+    assert.equal(statuses.at(-1), 'reconnecting')
+    timers.shift()()
+    await tick()
+    refuse = false
+    timers.shift()()
+    await tick()
+    assert.equal(statuses.at(-1), 'connected')
+    assert.ok(!statuses.slice(4).includes('token'), 'reconnects never return to the gate while the token works')
+
+    // Once retries run out, back to the gate with the draft intact.
+    refuse = true
+    panel.handleMessage({ type: 'stream-ended' })
+    while (timers.length) {
+      timers.shift()()
+      await tick()
+    }
+    assert.equal(statuses.at(-1), 'token')
+    assert.equal(panel.gate, 'lost')
+    assert.equal(panel.tokenDraft, 'right-token')
+    assert.equal(panel.sessionToken, '')
+    assert.equal(urls.length, 1 + 1 + 2 + 8)
+    assert.ok(urls.slice(1).every(u => new URL(u).searchParams.get('token') === 'right-token'))
+
+    // A gate-submitted connect after giving up is a first connect again.
+    const before = urls.length
+    panel.submitToken('right-token')
+    await tick()
+    assert.equal(panel.gate, 'failed')
+    assert.equal(timers.length, 0)
+    assert.equal(urls.length, before + 1)
+  } finally {
+    console.debug = previousDebug
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+})
+
+test('token gate: a browser error echoing the URL never puts the token in the log or on screen', async () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const { panel } = gatedPanel(async ({ url }) => {
+    throw new SyntaxError(`Failed to construct 'WebTransport': The URL '${url}' is invalid.`)
+  })
+  try {
+    panel.submitToken('s3cret-token')
+    await tick()
+    assert.equal(panel.gate, 'failed')
+    assert.match(panel.lastError, /token=\[redacted\]/)
+    assert.equal(panel.lastError.includes('s3cret'), false)
+    assert.equal(getDebugLogs().some(line => line.includes('s3cret')), false)
+    assert.equal(panel.tokenDraft, 's3cret-token')
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('token gate renders as session controls with the draft and fitting actions', () => {
+  const previousDocument = globalThis.document
+  globalThis.document = {
+    createElement: tag => new FakeElement(tag),
+    createElementNS: (_ns, tag) => new FakeElement(tag),
+    activeElement: null
+  }
+  const { panel } = gatedPanel(async () => {})
+  Object.assign(panel, {
+    status: 'token',
+    tokenDraft: 'half-typed',
+    lastError: 'Opening handshake failed.',
+    cbs: { onShowLog() {} },
+    stateLabel: new FakeElement('span'),
+    metaLabel: new FakeElement('span'),
+    body: new FakeElement('div'),
+    controls: new FakeElement('div')
+  })
+  try {
+    for (const [gate, label, submit] of [
+      ['enter', 'Viewer token required', 'Connect'],
+      ['failed', 'Couldn\u2019t connect', 'Connect'],
+      ['lost', 'Connection lost', 'Reconnect']
+    ]) {
+      panel.gate = gate
+      panel.renderControls()
+      const nodes = walk(panel.body)
+      const input = nodes.find(n => n.tagName === 'input')
+      assert.equal(panel.stateLabel.textContent, label)
+      assert.equal(panel.controls.dataset.gate, gate)
+      assert.equal(input.value, 'half-typed')
+      assert.equal(input.getAttribute('type'), 'password')
+      assert.equal(input.readOnly, false)
+      assert.ok(nodes.some(n => n.tagName === 'button' && n.textContent === submit))
+      const text = panel.body.textContent
+      assert.equal(text.includes('Opening handshake failed.'), gate !== 'enter')
+      if (gate === 'failed') assert.match(text, /viewer token, host, port and certificate/)
+    }
+    panel.status = 'connecting'
+    panel.gate = 'failed'
+    panel.renderControls()
+    const busy = walk(panel.body).find(n => n.tagName === 'input')
+    assert.equal(panel.stateLabel.textContent, 'Connecting\u2026')
+    assert.equal(busy.readOnly, true, 'the field stays in place but read-only while connecting')
+    assert.equal(busy.value, 'half-typed')
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
