@@ -14,7 +14,7 @@ registerHooks({
 })
 const { StreamPanel } = await import('../src/ui/stream.ts')
 const { Transport } = await import('../src/transport.ts')
-const { loadConnections, saveConnections, appendFingerprint } = await import('../src/ui/sidebar.ts')
+const { loadConnections, saveConnections, appendFingerprint, splitHostPort } = await import('../src/ui/sidebar.ts')
 const { getDebugLogs } = await import('../src/util.ts')
 
 function wire(flags, timestampMs, data) {
@@ -239,6 +239,13 @@ test('viewer tokens are scrubbed from new and legacy saved connections', () => {
     if (previousStorage === undefined) delete globalThis.localStorage
     else globalThis.localStorage = previousStorage
   }
+})
+
+test('pasted endpoints split bracketed IPv6 and hostname ports', () => {
+  assert.deepEqual(splitHostPort('[2001:db8::1]:52099'), { host: '[2001:db8::1]', port: '52099' })
+  assert.deepEqual(splitHostPort('desktop.local:52099'), { host: 'desktop.local', port: '52099' })
+  assert.deepEqual(splitHostPort('https://desktop.local:52099/'), { host: 'desktop.local', port: '52099' })
+  assert.deepEqual(splitHostPort('2001:db8::1'), { host: '2001:db8::1' })
 })
 
 test('transport close is harmless when empty, active or already closed', async () => {

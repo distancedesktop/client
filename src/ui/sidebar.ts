@@ -71,6 +71,17 @@ export interface SidebarCallbacks {
 const DEFAULT_PORT = 52020
 let fieldSeq = 0
 
+// Split a pasted endpoint into host and port. IPv6 needs brackets for the
+// port to be unambiguous; bare IPv6 (several colons, no brackets) is left as a host.
+export function splitHostPort(value: string): { host: string, port?: string } {
+  const clean = value.trim().replace(/^https?:\/\//, '').replace(/\/$/, '')
+  const bracketed = clean.match(/^(\[[^\]]+\]):(\d{1,5})$/)
+  if (bracketed) return { host: bracketed[1], port: bracketed[2] }
+  const plain = clean.match(/^([^:]+):(\d{1,5})$/)
+  if (plain) return { host: plain[1], port: plain[2] }
+  return { host: clean }
+}
+
 export class Sidebar {
   private root: HTMLElement
   private cbs: SidebarCallbacks
@@ -284,14 +295,13 @@ export class Sidebar {
     ;(conn?.trustedCert ? caRadio : pinRadio).checked = true
     syncCert()
 
-    // Pasting "host:port" into the address splits it. Bare IPv6 (several
-    // colons) is left untouched.
+    // Pasting "host:port" into the address splits it.
     const syncNamePlaceholder = () => { name.placeholder = host.value.trim() || 'Optional' }
     const splitHost = () => {
-      const m = host.value.trim().replace(/^https?:\/\//, '').replace(/\/$/, '').match(/^([^:]+):(\d{1,5})$/)
-      if (!m) return
-      host.value = m[1]
-      port.value = m[2]
+      const parsed = splitHostPort(host.value)
+      if (!parsed.port) return
+      host.value = parsed.host
+      port.value = parsed.port
       syncNamePlaceholder()
     }
     host.addEventListener('change', splitHost)
