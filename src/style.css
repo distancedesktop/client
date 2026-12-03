@@ -432,6 +432,80 @@ body {
   outline: 1px solid var(--accent);
 }
 
+.token-gate {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+  padding: 24px;
+}
+
+.token-form {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.token-form h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.token-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.token-form input {
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+
+.token-form input:focus {
+  border-color: var(--accent);
+}
+
+.token-error {
+  color: #ffd9dd;
+  border-left: 2px solid var(--danger);
+  padding-left: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.token-form button {
+  padding: 8px 12px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.token-form button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.token-form button:not(:disabled):hover {
+  background: var(--accent-hover);
+}
+
 /* Stats overlay */
 .stats {
   position: absolute;
