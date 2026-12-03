@@ -123,6 +123,7 @@ export class StreamPanel {
     input.disabled = this.connecting
     input.addEventListener('input', () => {
       this.tokenDraft = input.value
+      input.setCustomValidity('')
     })
 
     const submit = el('button', { type: 'submit', text: this.connecting ? 'Connecting\u2026' : 'Connect' }) as HTMLButtonElement
