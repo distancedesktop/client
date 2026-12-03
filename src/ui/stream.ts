@@ -545,7 +545,12 @@ export class StreamPanel {
       if (document.fullscreenElement) void document.exitFullscreen()
       return
     }
-    document.documentElement.requestFullscreen?.().catch(() => {
+    if (!document.documentElement.requestFullscreen) {
+      toast('Fullscreen is not available here', 'err')
+      this.syncFullscreen()
+      return
+    }
+    document.documentElement.requestFullscreen().catch(() => {
       toast('Fullscreen is not available here', 'err')
       this.syncFullscreen()
     })

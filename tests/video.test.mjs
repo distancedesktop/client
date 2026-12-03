@@ -410,6 +410,25 @@ test('FPS updates refresh the streaming label without replacing Stop or input co
   }
 })
 
+test('unsupported fullscreen clears the switch instead of leaving a false state', () => {
+  const previousDocument = globalThis.document
+  globalThis.document = {
+    documentElement: {},
+    fullscreenElement: null,
+    getElementById: () => null
+  }
+  const panel = Object.create(StreamPanel.prototype)
+  const box = { checked: true }
+  panel.fullscreenSwitch = box
+  try {
+    panel.setFullscreen(true)
+    assert.equal(box.checked, false)
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+})
+
 // A StreamPanel with a scripted transport, for the token gate's state machine.
 function gatedPanel(connect) {
   const panel = Object.create(StreamPanel.prototype)
