@@ -31,7 +31,8 @@ export function toast(msg: string, kind: 'info' | 'err' | 'ok' = 'info', ms = 32
   const t = document.getElementById('toast')
   if (!t) return
   t.textContent = msg
-  t.className = `toast ${kind === 'info' ? '' : kind}`
+  t.className = `toast ${kind}`
+  t.onclick = () => t.classList.add('hidden')
   if (toastTimer) window.clearTimeout(toastTimer)
   toastTimer = window.setTimeout(() => t.classList.add('hidden'), ms)
 }

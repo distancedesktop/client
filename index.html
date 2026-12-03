@@ -6,19 +6,19 @@
     <meta name="color-scheme" content="dark" />
     <!-- WebTransport connections are made to arbitrary agent hosts over https. -->
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; media-src 'self'; img-src 'self' data: blob:;">
-    <title>Distance Client</title>
+    <title>Distance</title>
   </head>
   <body>
     <div id="app">
-      <aside id="sidebar"></aside>
-      <main id="stream-area">
-        <div id="stream-placeholder" class="stream-placeholder">
-          <p>Select a connection to begin</p>
-        </div>
+      <aside id="sidebar" aria-label="Connections"></aside>
+      <main id="stage">
+        <div id="stage-empty" class="stage-empty"></div>
         <div id="stream-panel" class="hidden"></div>
+        <button id="sidebar-handle" class="icon-btn sidebar-handle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Show sidebar" aria-keyshortcuts="Control+B Meta+B" title="Show sidebar"></button>
+        <div id="scrim" class="scrim"></div>
+        <div id="debug-overlay" class="hidden"></div>
+        <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
       </main>
-      <div id="debug-overlay" class="hidden"></div>
-      <div id="toast" class="toast hidden"></div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

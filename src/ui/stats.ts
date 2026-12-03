@@ -17,18 +17,25 @@ export class StatsOverlay {
   constructor() {
     this.el = document.createElement('div')
     this.el.className = 'stats hidden'
+    this.el.setAttribute('aria-hidden', 'true')
+  }
+
+  get isVisible(): boolean {
+    return this.visible
   }
 
   toggle(): void {
-    this.visible = !this.visible
-    this.el.classList.toggle('hidden', !this.visible)
-    if (this.visible) this.render()
+    this.setVisible(!this.visible)
   }
 
   show(): void {
-    this.visible = true
-    this.el.classList.remove('hidden')
-    this.render()
+    this.setVisible(true)
+  }
+
+  setVisible(on: boolean): void {
+    this.visible = on
+    this.el.classList.toggle('hidden', !on)
+    if (on) this.render()
   }
 
   update(v: Partial<StatsView>): void {
@@ -36,20 +43,19 @@ export class StatsOverlay {
     if (this.visible) this.render()
   }
 
-  private row(k: string, v: string, cls = ''): string {
-    return `<div class="stat"><span class="k">${k}</span><span class="v ${cls}">${v}</span></div>`
+  private cell(v: string, unit: string, cls = ''): string {
+    return `<span class="stat ${cls}">${v}<span class="u">${unit}</span></span>`
   }
 
   private render(): void {
     const v = this.last
     const rttCls = v.rtt > 150 ? 'crit' : v.rtt > 60 ? 'bad' : ''
-    const fpsCls = v.fps === 0 ? 'bad' : ''
-    const bitrateCls = v.bitrate === 0 ? 'bad' : ''
+    const [rate, unit] = v.bitrate ? formatBitrate(v.bitrate).split(' ') : ['\u2013', 'bps']
     this.el.innerHTML =
-      this.row('fps', v.fps ? `${v.fps}` : '\u2014', fpsCls) +
-      this.row('rtt', v.rtt ? `${v.rtt} ms` : '\u2014', rttCls) +
-      this.row('bitrate', v.bitrate ? formatBitrate(v.bitrate) : '\u2014', bitrateCls) +
-      this.row('res', v.width ? `${v.width}\u00d7${v.height}` : '\u2014') +
-      this.row('link', v.online ? 'up' : 'down', v.online ? '' : 'crit')
+      `<span class="link ${v.online ? '' : 'crit'}"></span>` +
+      this.cell(v.fps ? `${v.fps}` : '\u2013', 'fps', v.fps === 0 ? 'bad' : '') +
+      this.cell(v.rtt ? `${v.rtt}` : '\u2013', 'ms', rttCls) +
+      this.cell(rate, unit, v.bitrate === 0 ? 'bad' : '') +
+      (v.width ? `<span class="stat">${v.width}\u00d7${v.height}</span>` : '')
   }
 }
