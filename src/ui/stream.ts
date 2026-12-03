@@ -150,7 +150,9 @@ export class StreamPanel {
   // The gate's draft, for carrying into a session that replaces this one
   // before it ever connected (an address fix after a failed attempt).
   get gateDraft(): string {
-    return this.status === 'token' ? this.tokenDraft : ''
+    // A token that has already worked belongs to the old endpoint and must not
+    // be prefilled (and potentially submitted) against a different one.
+    return this.status === 'token' && !this.everConnected ? this.tokenDraft : ''
   }
 
   // Caret at the end of the draft, ready for a correction. False when no
