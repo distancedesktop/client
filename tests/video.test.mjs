@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerHooks } from 'node:module'
+import { ed25519 } from '@noble/curves/ed25519'
 import { VideoRecordParser } from '../src/video.ts'
 import { Decoder } from '../src/decoder.ts'
 
@@ -21,6 +22,18 @@ const { ConnectionHealth, poorMetric } = await import('../src/ui/health.ts')
 const { chord, SHORTCUTS } = await import('../src/ui/shortcuts.ts')
 const { filterCommands } = await import('../src/ui/palette.ts')
 const { displayNumber, layoutDisplays } = await import('../src/ui/displays.ts')
+const { MemoryPairingStore } = await import('../src/pairing/store.ts')
+const { deviceIdForPublicKey } = await import('../src/pairing/identity.ts')
+const { AgentHttpError } = await import('../src/pairing/protocol.ts')
+const { b64urlDecode, b64urlEncode, concatBytes, hexToBytes, utf8 } = await import('../src/pairing/encoding.ts')
+
+const testIdentityKeys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
+const testIdentityPublic = new Uint8Array(await crypto.subtle.exportKey('raw', testIdentityKeys.publicKey))
+const testIdentity = {
+  privateKey: testIdentityKeys.privateKey,
+  publicKey: testIdentityPublic,
+  deviceId: deviceIdForPublicKey(testIdentityPublic)
+}
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -395,13 +408,50 @@ test('unsupported fullscreen leaves the fullscreen control unpressed', () => {
   }
 })
 
-// A StreamPanel with a scripted transport, for the token gate's state machine.
-function gatedPanel(connect) {
+// A StreamPanel with a scripted transport and mocked auth endpoints, for the
+// pairing/ticket connect state machine.
+const agentSecret = new Uint8Array(32).fill(7)
+const agentPublic = ed25519.getPublicKey(agentSecret)
+const pairedSpkiBytes = hexToBytes('aa'.repeat(32))
+const pairedSpkiHex = 'aa'.repeat(32)
+
+function authEndpoints(ticketPrefix = 'ticket') {
+  const state = { calls: [], tickets: 0, nonce: new Uint8Array(32) }
+  return {
+    state,
+    async post(path, body) {
+      state.calls.push({ path, body: structuredClone(body) })
+      if (path === '/auth/v1/challenge') {
+        state.nonce = new Uint8Array(32).fill(state.tickets + 1)
+        const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes), agentSecret)
+        return { nonce: b64urlEncode(state.nonce), agent_sig: b64urlEncode(sig), spki_hash: pairedSpkiHex }
+      }
+      if (path === '/auth/v1/response') {
+        const signed = concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes)
+        if (!ed25519.verify(b64urlDecode(body.sig), signed, testIdentity.publicKey)) throw new Error('bad client signature')
+        return { ticket: `${ticketPrefix}-${++state.tickets}` }
+      }
+      throw new Error(`unexpected endpoint ${path}`)
+    }
+  }
+}
+
+function gatedPanel(connect, endpoints = authEndpoints(), { paired = true } = {}) {
   const panel = Object.create(StreamPanel.prototype)
   const statuses = []
+  const pairingStore = new MemoryPairingStore()
+  if (paired) {
+    pairingStore.set('c', {
+      agentDeviceId: 'agent-device',
+      agentPublicKey: b64urlEncode(agentPublic),
+      spkiSha256: pairedSpkiHex,
+      clientName: 'Test client',
+      pairedAt: Date.now()
+    })
+  }
   Object.assign(panel, {
-    config: { id: 'c', name: 'Desk', host: 'desk.local', port: 52020, fingerprints: ['a'.repeat(64)] },
-    cbs: { onStatusChange: status => statuses.push(status), onError() {} },
+    config: { id: 'c', name: 'Desk', host: 'desk.local', port: 52020, fingerprints: [pairedSpkiHex] },
+    cbs: { onStatusChange: status => statuses.push(status), onError() {}, onOutcome() {}, onConfigChange() {} },
     transport: { connect, close() {}, listDisplays() {} },
     decoder: { reset() {} },
     input: { detach() {} },
@@ -411,89 +461,92 @@ function gatedPanel(connect) {
     connecting: false,
     destroyed: false,
     reconnectTimer: undefined,
-    tokenDraft: '',
-    sessionToken: '',
+    pairingStore,
+    identity: testIdentity,
+    paired: undefined,
+    pairingDraft: '',
+    pairingShown: false,
+    pairingBusy: false,
+    sessionTicket: '',
     gate: 'enter',
     authenticated: false,
     everConnected: false,
     lastError: '',
     streaming: false,
     live: false,
-    displays: []
+    displays: [],
+    agentEndpoints: () => endpoints
   })
-  return { panel, statuses }
+  return { panel, statuses, endpoints }
 }
 
-const tick = () => new Promise(resolve => setImmediate(resolve))
+const tick = async () => {
+  for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve))
+}
 
-test('token gate: no connect before a token, first failure keeps the draft, reconnects reuse the in-memory token', async () => {
+test('pairing gate: an unpaired host prompts before any network connect', async () => {
+  const urls = []
+  const { panel, statuses } = gatedPanel(async ({ url }) => urls.push(url), authEndpoints(), { paired: false })
+  await panel.connect()
+  assert.deepEqual(statuses, ['pairing'])
+  assert.equal(urls.length, 0)
+})
+
+test('pairing gate: auth 401 deletes the stored pairing and shows Pair again', async () => {
+  const endpoints = {
+    state: { calls: [] },
+    async post(path) {
+      this.state.calls.push(path)
+      throw new AgentHttpError(401, 'unknown device')
+    }
+  }
+  const { panel, statuses } = gatedPanel(async () => {
+    throw new Error('transport must not be attempted')
+  }, endpoints)
+  await panel.connect()
+  assert.equal(statuses.at(-1), 'pairing')
+  assert.equal(panel.gate, 'again')
+  assert.equal(panel.paired, undefined)
+  assert.equal(panel.pairingStore.get('c'), undefined)
+  assert.deepEqual(endpoints.state.calls, ['/auth/v1/challenge'])
+})
+
+test('ticket connect: first failure is not a pairing prompt; reconnects authenticate fresh tickets without a code', async () => {
   const previousWindow = globalThis.window
   const previousDebug = console.debug
   const timers = []
-  globalThis.window = { setTimeout: fn => timers.push(fn), clearTimeout() {} }
+  globalThis.window = { setTimeout: fn => timers.push(fn), clearTimeout() {}, setInterval: () => 1, clearInterval() {} }
   console.debug = () => {}
   const urls = []
-  let refuse = true
+  let refuse = false
+  const endpoints = authEndpoints()
   const { panel, statuses } = gatedPanel(async ({ url }) => {
     urls.push(url)
     if (refuse) throw new Error('Opening handshake failed.')
-  })
+  }, endpoints)
   try {
     await panel.connect()
-    assert.deepEqual(statuses, ['token'], 'opening a session asks for the token')
-    assert.equal(urls.length, 0, 'nothing touches the network before the gate is submitted')
-
-    panel.submitToken(' wrong-token ')
-    await tick()
-    assert.equal(new URL(urls[0]).searchParams.get('token'), 'wrong-token')
-    assert.deepEqual(statuses.slice(1), ['connecting', 'token'])
-    assert.equal(panel.gate, 'failed')
-    assert.equal(panel.tokenDraft, ' wrong-token ', 'the draft survives a failed first connect')
-    assert.equal(panel.gateDraft, ' wrong-token ', 'an unauthenticated draft may be carried across an endpoint fix')
-    assert.equal(panel.lastError, 'Opening handshake failed.')
-    assert.equal(timers.length, 0, 'a first-connect failure does not enter the reconnect loop')
-    assert.equal(urls.length, 1)
-
-    refuse = false
-    panel.submitToken('right-token')
-    await tick()
     assert.equal(statuses.at(-1), 'connected')
-    assert.equal(panel.authenticated, true)
+    assert.equal(new URL(urls[0]).searchParams.get('ticket'), 'ticket-1')
+    assert.equal(endpoints.state.tickets, 1)
 
-    // A drop after the token worked reconnects with it, without the gate.
     refuse = true
     panel.handleMessage({ type: 'transport-closed' })
     assert.equal(statuses.at(-1), 'reconnecting')
     timers.shift()()
     await tick()
+    assert.equal(statuses.at(-1), 'reconnecting', 'a failed reconnect stays in backoff')
     refuse = false
-    timers.shift()()
-    await tick()
-    assert.equal(statuses.at(-1), 'connected')
-    assert.ok(!statuses.slice(4).includes('token'), 'reconnects never return to the gate while the token works')
-
-    // Once retries run out, back to the gate with the draft intact.
-    refuse = true
-    panel.handleMessage({ type: 'transport-closed' })
     while (timers.length) {
       timers.shift()()
       await tick()
+      if (statuses.at(-1) === 'connected') break
     }
-    assert.equal(statuses.at(-1), 'token')
-    assert.equal(panel.gate, 'lost')
-    assert.equal(panel.tokenDraft, 'right-token')
-    assert.equal(panel.gateDraft, '', 'a token that worked on the old endpoint is not carried to a new one')
-    assert.equal(panel.sessionToken, '')
-    assert.equal(urls.length, 1 + 1 + 2 + 8)
-    assert.ok(urls.slice(1).every(u => new URL(u).searchParams.get('token') === 'right-token'))
-
-    // A gate-submitted connect after giving up is a first connect again.
-    const before = urls.length
-    panel.submitToken('right-token')
-    await tick()
-    assert.equal(panel.gate, 'failed')
-    assert.equal(timers.length, 0)
-    assert.equal(urls.length, before + 1)
+    assert.equal(statuses.at(-1), 'connected')
+    assert.equal(new URL(urls.at(-1)).searchParams.get('ticket'), `ticket-${endpoints.state.tickets}`)
+    assert.ok(endpoints.state.tickets >= 2, 'each reconnect gets a fresh single-use ticket')
+    assert.ok(!statuses.includes('pairing'), 'reconnects never ask for the pairing code again')
+    assert.equal(JSON.stringify(endpoints.state.calls).includes('482916'), false)
   } finally {
     console.debug = previousDebug
     if (previousWindow === undefined) delete globalThis.window
@@ -501,26 +554,24 @@ test('token gate: no connect before a token, first failure keeps the draft, reco
   }
 })
 
-test('token gate: a browser error echoing the URL never puts the token in the log or on screen', async () => {
+test('ticket connect: a browser error echoing the URL never puts the ticket in the log or on screen', async () => {
   const previousDebug = console.debug
   console.debug = () => {}
   const { panel } = gatedPanel(async ({ url }) => {
     throw new SyntaxError(`Failed to construct 'WebTransport': The URL '${url}' is invalid.`)
   })
   try {
-    panel.submitToken('s3cret-token')
-    await tick()
-    assert.equal(panel.gate, 'failed')
-    assert.match(panel.lastError, /token=\[redacted\]/)
-    assert.equal(panel.lastError.includes('s3cret'), false)
-    assert.equal(getDebugLogs().some(line => line.includes('s3cret')), false)
-    assert.equal(panel.tokenDraft, 's3cret-token')
+    await panel.connect()
+    assert.equal(panel.status, 'disconnected')
+    assert.match(panel.lastError, /ticket=\[redacted\]/)
+    assert.equal(panel.lastError.includes('ticket-1'), false)
+    assert.equal(getDebugLogs().some(line => line.includes('ticket-1')), false)
   } finally {
     console.debug = previousDebug
   }
 })
 
-test('token gate panel keeps the draft, masks it, and fits its actions to why it is up', () => {
+test('pairing gate panel keeps the draft, masks it, and fits its actions to why it is up', () => {
   const previousDocument = globalThis.document
   globalThis.document = {
     createElement: tag => new FakeElement(tag),
@@ -529,9 +580,9 @@ test('token gate panel keeps the draft, masks it, and fits its actions to why it
   }
   const { panel } = gatedPanel(async () => {})
   Object.assign(panel, {
-    status: 'token',
-    tokenDraft: 'half-typed',
-    lastError: 'Opening handshake failed.',
+    status: 'pairing',
+    pairingDraft: '1234',
+    lastError: 'pairing confirmation failed',
     cbs: { onShowLog() {}, onBack() {} },
     center: new FakeElement('div'),
     announce: new FakeElement('div'),
@@ -539,9 +590,9 @@ test('token gate panel keeps the draft, masks it, and fits its actions to why it
   })
   try {
     for (const [gate, title, submit] of [
-      ['enter', 'Desk', 'Connect'],
-      ['failed', 'Couldn\u2019t connect', 'Connect'],
-      ['lost', 'Connection lost', 'Reconnect']
+      ['enter', 'Desk', 'Pair and connect'],
+      ['failed', 'Pairing failed', 'Pair and connect'],
+      ['again', 'Pair again', 'Pair again']
     ]) {
       panel.gate = gate
       panel.renderPanel()
@@ -549,14 +600,16 @@ test('token gate panel keeps the draft, masks it, and fits its actions to why it
       const input = nodes.find(n => n.tagName === 'input')
       assert.equal(nodes.find(n => n.tagName === 'h2').textContent, title)
       assert.equal(panel.announce.textContent, title)
-      assert.equal(input.value, 'half-typed')
+      assert.equal(input.value, '1234')
       assert.equal(input.getAttribute('type'), 'password')
-      assert.equal(input.getAttribute('autocomplete'), 'off')
+      assert.equal(input.getAttribute('autocomplete'), 'one-time-code')
+      assert.equal(input.getAttribute('inputmode'), 'numeric')
+      assert.equal(input.getAttribute('maxlength'), '6')
       assert.ok(nodes.some(n => n.tagName === 'button' && n.attributes.type === 'submit' && n.textContent.startsWith(submit)))
       const text = panel.center.textContent
-      assert.equal(text.includes('Opening handshake failed.'), gate !== 'enter')
-      assert.match(text, /Not saved/)
-      if (gate === 'failed') assert.match(text, /viewer token, host, port and certificate/)
+      assert.equal(text.includes('pairing confirmation failed'), gate !== 'enter')
+      assert.match(text, /never saved/)
+      assert.match(text, /distance-agent pair/)
     }
     panel.status = 'connecting'
     panel.gate = 'failed'
@@ -565,8 +618,8 @@ test('token gate panel keeps the draft, masks it, and fits its actions to why it
     assert.equal(nodes.find(n => n.tagName === 'h2').textContent, 'Connecting')
     assert.equal(nodes.some(n => n.tagName === 'input'), false, 'connecting shows progress, not the field')
     assert.ok(nodes.some(n => n.attributes.role === 'progressbar'))
-    assert.equal(panel.tokenDraft, 'half-typed', 'the draft waits in memory in case the attempt fails')
-    assert.equal(panel.center.textContent.includes('half-typed'), false)
+    assert.equal(panel.pairingDraft, '1234', 'the draft waits in memory in case the attempt fails')
+    assert.equal(panel.center.textContent.includes('1234'), false)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument

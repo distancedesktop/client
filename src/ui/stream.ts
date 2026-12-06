@@ -4,6 +4,9 @@ import { Decoder } from '../decoder'
 import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
 import { appendFingerprint, thumbnails } from '../store'
+import { loadIdentity, type IdentityKeyMaterial } from '../pairing/identity'
+import { AgentHttpError, FetchPairingEndpoints, authenticateAgent, defaultClientName, pairWithAgent } from '../pairing/protocol'
+import { LocalStoragePairingStore, type PairedAgent } from '../pairing/store'
 import { bitrateBps, loadSettings, type Settings, type StatsMode } from '../settings'
 import { StatsOverlay } from './stats'
 import { ConnectionHealth, poorMetric } from './health'
@@ -19,17 +22,18 @@ const RECONNECT_BASE_MS = 500
 const RECONNECT_CAP_MS = 15_000
 const RECONNECT_MAX_ATTEMPTS = 8
 
-const NO_FINGERPRINT = 'No fingerprint configured, and this connection is not marked as using a trusted certificate'
+const NO_FINGERPRINT = 'No certificate pin is stored for this computer yet. Pair it first.'
+const DEFAULT_AUTH_PORT = 52022
 // Set once the user has captured the pointer; the capture hint is then redundant.
 const INPUT_LEARNED = 'distance-input-learned'
 
 // How long the toolbar stays after the pointer leaves it.
 const TOOLBAR_IDLE_MS = 2500
 
-type ViewState = 'token' | 'connecting' | 'reconnecting' | 'streaming' | 'halted' | 'failed'
-// Why the token gate is up: a fresh session, a first connect that failed, or
-// reconnects that ran out.
-type Gate = 'enter' | 'failed' | 'lost'
+type ViewState = 'pairing' | 'connecting' | 'reconnecting' | 'streaming' | 'halted' | 'failed'
+// Why the pairing gate is up: first pairing, a failed pairing attempt, or a
+// revoked/unknown device that must pair again.
+type Gate = 'enter' | 'failed' | 'again'
 
 export interface StreamPanelCallbacks {
   onStatusChange: (status: string) => void
@@ -69,7 +73,7 @@ export class StreamPanel {
   private warn: HTMLElement
   private hint: HTMLElement
   private announce: HTMLElement
-  private tokenInput: HTMLInputElement | null = null
+  private pairingInput: HTMLInputElement | null = null
   private countdown: HTMLElement | null = null
   private panelTitle: HTMLElement | null = null
   private retryBtn: HTMLButtonElement | null = null
@@ -103,15 +107,20 @@ export class StreamPanel {
   private mediaLagMs = 0
   private keysLocked = false
 
-  // The viewer token lives only in memory, never in storage or the log.
-  // `tokenDraft` is the gate's field and survives failed attempts;
-  // `sessionToken` is what connects use once the gate has been submitted.
-  private tokenDraft = ''
-  private sessionToken = ''
-  private tokenShown = false
+  // Pairing metadata is public (agent key and certificate pin). The client's
+  // private Ed25519 identity stays in non-extractable WebCrypto storage.
+  private pairingStore = new LocalStoragePairingStore()
+  private identity: IdentityKeyMaterial | null = null
+  private paired: PairedAgent | undefined
+  private pairingDraft = ''
+  private pairingShown = false
+  private pairingBusy = false
   private gate: Gate = 'enter'
-  // Set once the session token has completed a connect. Only then may a drop
-  // retry with it; before that a failure goes back to the gate.
+  // Tickets are short-lived and single-use. They live only in memory and every
+  // WebTransport attempt authenticates again for a fresh one.
+  private sessionTicket = ''
+  // Set once a ticket has completed a connect. Only then may a drop retry
+  // automatically; before that a failure is shown as a first-connect failure.
   private authenticated = false
 
   private attempt = 0
@@ -138,11 +147,10 @@ export class StreamPanel {
   private onResize = () => this.applyScaling()
   private onMove = (e: PointerEvent) => this.onPointerMove(e)
 
-  constructor(root: HTMLElement, config: ConnectionConfig, cbs: StreamPanelCallbacks, tokenDraft = '') {
+  constructor(root: HTMLElement, config: ConnectionConfig, cbs: StreamPanelCallbacks) {
     this.root = root
     this.config = config
     this.cbs = cbs
-    this.tokenDraft = tokenDraft
     this.prefs = loadSettings()
 
     this.transport = new Transport()
@@ -264,18 +272,10 @@ export class StreamPanel {
     this.render()
   }
 
-  // The gate's draft, for carrying into a session that replaces this one
-  // before it ever connected (an address fix after a failed attempt).
-  get gateDraft(): string {
-    // A token that has already worked belongs to the old endpoint and must not
-    // be prefilled (and potentially submitted) against a different one.
-    return this.status === 'token' && !this.everConnected ? this.tokenDraft : ''
-  }
-
   // Caret at the end of the draft, ready for a correction. False when no
   // gate is on screen.
   focusGate(): boolean {
-    const input = this.tokenInput
+    const input = this.pairingInput
     if (!input?.isConnected) return false
     input.focus()
     input.setSelectionRange(input.value.length, input.value.length)
@@ -289,7 +289,7 @@ export class StreamPanel {
   }
 
   private viewState(): ViewState {
-    if (this.status === 'token') return 'token'
+    if (this.status === 'pairing') return 'pairing'
     if (this.status === 'disconnected') return 'failed'
     if (this.status === 'reconnecting') return 'reconnecting'
     if (this.status === 'connecting') return 'connecting'
@@ -304,7 +304,7 @@ export class StreamPanel {
     const state = this.viewState()
     const prev = this.root.dataset.state
     this.root.dataset.state = state
-    this.root.dataset.gate = state === 'token' ? this.gate : ''
+    this.root.dataset.gate = state === 'pairing' ? this.gate : ''
     this.root.dataset.everLive = String(this.everLive)
     this.root.toggleAttribute('data-switching', this.switching && state === 'streaming')
     if (state !== 'streaming') {
@@ -327,22 +327,22 @@ export class StreamPanel {
   }
 
   // The centred panel for every state but streaming. Rebuilt only when what
-  // it shows changes, so a token being typed is never replaced underfoot.
+  // it shows changes, so a pairing code being typed is never replaced underfoot.
   private renderPanel(): void {
     const state = this.viewState()
-    const key = [state, this.gate, this.lastError, this.halt?.title, this.displays.length].join('|')
+    const key = [state, this.gate, this.pairingBusy, this.lastError, this.halt?.title, this.displays.length].join('|')
     if (key === this.panelKey) return
     this.panelKey = key
     const hadFocus = this.center.contains(document.activeElement)
     const idle = !document.activeElement || document.activeElement === document.body
-    this.tokenInput = null
+    this.pairingInput = null
     this.countdown = null
     this.panelTitle = null
     this.retryBtn = null
     let panel: HTMLElement | null = null
     let title = ''
     switch (state) {
-      case 'token':
+      case 'pairing':
         panel = this.gatePanel()
         title = this.gateTitle()
         break
@@ -395,8 +395,8 @@ export class StreamPanel {
     this.center.replaceChildren(...(panel ? [panel] : []))
     if (title) this.announce.textContent = title
     // The control that was used is usually gone; land on the next action. The
-    // token field also takes focus when nothing else holds it.
-    if (this.tokenInput && (hadFocus || idle)) this.focusGate()
+    // pairing field also takes focus when nothing else holds it.
+    if (this.pairingInput && (hadFocus || idle)) this.focusGate()
     else if (panel && hadFocus) panel.querySelector<HTMLElement>('.btn.primary:not(:disabled), .btn:not(:disabled)')?.focus()
   }
 
@@ -434,43 +434,48 @@ export class StreamPanel {
   }
 
   private gateTitle(): string {
-    return this.gate === 'enter' ? this.config.name : this.gate === 'lost' ? 'Connection lost' : 'Couldn\u2019t connect'
+    return this.gate === 'enter' ? this.config.name : this.gate === 'again' ? 'Pair again' : 'Pairing failed'
   }
 
   private gateHelp(): string {
-    if (this.gate === 'lost') return `Gave up after ${this.attempt} attempts. Check the viewer token and the agent.`
-    // Browsers report a refused token exactly like any other failed handshake.
-    return `Check the viewer token, host, port and ${this.config.trustedCert ? 'certificate' : 'certificate fingerprint'}.`
+    if (this.gate === 'again') return 'This device is no longer paired with the agent. Enter a new code from distance-agent pair.'
+    return 'Check the six-digit code and that the agent pairing window is still open.'
   }
 
-  // Connect-time token gate. Submitting only stores the token in memory for
-  // this session; it is never saved with the host.
+  // Connect-time pairing gate. The code is used only for the PAKE exchange;
+  // neither it nor the resulting ticket is ever saved with the host.
   private gatePanel(): HTMLElement {
     const { name, host, port } = this.config
-    const id = `token-${this.config.id}`
+    const id = `pairing-${this.config.id}`
     const input = el('input', {
-      type: this.tokenShown ? 'text' : 'password',
+      type: this.pairingShown ? 'text' : 'password',
       id,
       class: 'in mono',
       'aria-describedby': `${id}-err ${id}-hint`,
-      autocomplete: 'off',
+      autocomplete: 'one-time-code',
       autocapitalize: 'off',
-      spellcheck: 'false'
+      spellcheck: 'false',
+      inputmode: 'numeric',
+      pattern: '[0-9]{6}',
+      maxlength: '6'
     })
-    input.value = this.tokenDraft
+    input.value = this.pairingDraft
+    input.disabled = this.pairingBusy
     const error = el('p', { class: 'field-error', id: `${id}-err`, role: 'alert' })
     input.addEventListener('input', () => {
-      this.tokenDraft = input.value
+      input.value = input.value.replace(/\D/g, '').slice(0, 6)
+      this.pairingDraft = input.value
       error.textContent = ''
       input.removeAttribute('aria-invalid')
     })
 
-    const reveal = iconButton(this.tokenShown ? 'eyeOff' : 'eye', this.tokenShown ? 'Hide token' : 'Show token', 'reveal')
+    const reveal = iconButton(this.pairingShown ? 'eyeOff' : 'eye', this.pairingShown ? 'Hide pairing code' : 'Show pairing code', 'reveal')
+    reveal.disabled = this.pairingBusy
     reveal.addEventListener('click', () => {
-      this.tokenShown = !this.tokenShown
-      input.type = this.tokenShown ? 'text' : 'password'
-      reveal.replaceChildren(icon(this.tokenShown ? 'eyeOff' : 'eye'))
-      reveal.setAttribute('aria-label', this.tokenShown ? 'Hide token' : 'Show token')
+      this.pairingShown = !this.pairingShown
+      input.type = this.pairingShown ? 'text' : 'password'
+      reveal.replaceChildren(icon(this.pairingShown ? 'eyeOff' : 'eye'))
+      reveal.setAttribute('aria-label', this.pairingShown ? 'Hide pairing code' : 'Show pairing code')
       reveal.title = reveal.getAttribute('aria-label') ?? ''
     })
 
@@ -486,15 +491,17 @@ export class StreamPanel {
       nodes.push(...this.errorBox(), el('p', { class: 'hint', text: this.gateHelp() }))
     }
     nodes.push(
-      el('div', { class: 'f' }, [el('label', { for: id, text: 'Viewer token' }), el('div', { class: 'with-action' }, [input, reveal]), error]),
-      el('p', { class: 'hint', id: `${id}-hint` }, ['From ', el('code', { text: 'distance-agent --print-token' }), ' on that computer. Not saved.'])
+      el('div', { class: 'f' }, [el('label', { for: id, text: '6-digit pairing code' }), el('div', { class: 'with-action' }, [input, reveal]), error]),
+      el('p', { class: 'hint', id: `${id}-hint` }, ['Shown by ', el('code', { text: 'distance-agent pair' }), ' on that computer. The code is never saved.'])
     )
     const acts = el('div', { class: 'acts' })
-    if (this.gate !== 'enter') acts.append(...this.logButton(), ...this.editButton())
+    if (this.gate === 'failed') acts.append(...this.logButton(), ...this.editButton())
+    const submit = el('button', { type: 'submit', class: 'btn primary' }, [this.pairingBusy ? 'Pairing\u2026' : this.gate === 'again' ? 'Pair again' : 'Pair and connect', ...kbds('\u21b5')])
+    submit.disabled = this.pairingBusy
     acts.append(
       el('span', { class: 'sp' }),
       button(this.gate === 'enter' ? 'Cancel' : 'Close', () => this.cbs.onBack(), 'btn ghost'),
-      el('button', { type: 'submit', class: 'btn primary' }, [this.gate === 'lost' ? 'Reconnect' : 'Connect', ...kbds('\u21b5')])
+      submit
     )
     nodes.push(acts)
 
@@ -506,35 +513,73 @@ export class StreamPanel {
     })
     form.addEventListener('submit', (e) => {
       e.preventDefault()
-      if (!input.value.trim()) {
-        error.textContent = 'Enter the viewer token'
+      if (!/^\d{6}$/.test(input.value)) {
+        error.textContent = 'Enter the six digits shown on the agent'
         input.setAttribute('aria-invalid', 'true')
         input.focus()
         return
       }
       // Still inside the submit gesture, which fullscreen requires.
       if (this.prefs.startFullscreen && !this.everConnected && !document.fullscreenElement) this.setFullscreen(true, true)
-      this.submitToken(input.value)
+      this.submitPairing(input.value)
     })
-    this.tokenInput = input
+    this.pairingInput = input
     return form
   }
 
-  private submitToken(draft: string): void {
-    if (this.destroyed || this.connecting) return
-    this.tokenDraft = draft
-    this.sessionToken = draft.trim()
+  private submitPairing(code: string): void {
+    if (this.destroyed || this.connecting || this.pairingBusy) return
+    this.pairingDraft = code
+    this.pairingBusy = true
     this.lastError = ''
-    this.attempt = 0
-    void this.connect()
+    this.render()
+    void this.finishPairing(code)
+  }
+
+  private async finishPairing(code: string): Promise<void> {
+    try {
+      this.identity ??= await loadIdentity()
+      const result = await pairWithAgent(this.agentEndpoints(), this.identity, code, defaultClientName())
+      this.paired = result.pairing
+      this.pairingStore.set(this.config.id, result.pairing)
+      this.pinCertificate(result.pairing.spkiSha256)
+      this.pairingDraft = ''
+      this.pairingBusy = false
+      this.gate = 'enter'
+      this.attempt = 0
+      this.authenticated = false
+      this.cbs.onConfigChange()
+      void this.connect()
+    } catch (e) {
+      this.pairingBusy = false
+      if (this.destroyed) return
+      const message = e instanceof AgentHttpError && e.status === 0
+        ? 'The pairing endpoint is unreachable. Browser HTTPS cannot bypass the agent\u2019s self-signed certificate during first pairing.'
+        : (e as Error).message || 'Pairing failed'
+      this.lastError = message
+      this.gate = 'failed'
+      this.cbs.onError(`Pairing failed: ${message}`)
+      this.cbs.onOutcome?.(false)
+      this.setStatus('pairing')
+    }
   }
 
   // Back to the gate with the draft intact, so a typo is fixed, not retyped.
-  private askToken(gate: Gate): void {
+  private askPairing(gate: Gate): void {
     this.gate = gate
     this.authenticated = false
-    this.sessionToken = ''
-    this.setStatus('token')
+    this.sessionTicket = ''
+    this.setStatus('pairing')
+  }
+
+  private agentEndpoints(): FetchPairingEndpoints {
+    return new FetchPairingEndpoints(this.config.host, this.config.authPort ?? DEFAULT_AUTH_PORT)
+  }
+
+  private pinCertificate(spkiSha256: string): void {
+    const result = appendFingerprint(this.config.id, spkiSha256)
+    if (result.changed) this.config.fingerprints = result.fingerprints
+    else if (!this.config.fingerprints.includes(spkiSha256)) this.config.fingerprints = [spkiSha256, ...this.config.fingerprints]
   }
 
   private onFirstFrame(): void {
@@ -830,23 +875,33 @@ export class StreamPanel {
 
   private async connect(): Promise<void> {
     if (this.destroyed || this.connecting || this.reconnectTimer !== undefined) return
-    const fingerprints = this.activeFingerprints()
-    if (fingerprints.length === 0 && !this.config.trustedCert) {
-      this.fail(NO_FINGERPRINT)
-      return
-    }
-    // Nothing touches the network until the gate has supplied a token.
-    if (!this.sessionToken) {
-      this.askToken(this.gate)
+    this.paired = this.pairingStore.get(this.config.id)
+    if (!this.paired) {
+      this.askPairing(this.gate === 'failed' ? 'failed' : 'enter')
       return
     }
 
     this.connecting = true
     this.setStatus(this.attempt > 0 ? 'reconnecting' : 'connecting')
-    const url = wtUrl(this.config.host, this.config.port, this.sessionToken)
-    debugLog('Connecting to', wtUrl(this.config.host, this.config.port), fingerprints.length ? `(${fingerprints.length} pinned fingerprint(s))` : '(trusted certificate)')
     try {
+      this.identity ??= await loadIdentity()
+      const auth = await authenticateAgent(this.agentEndpoints(), this.identity, this.paired)
+      if (auth.spkiSha256 !== this.paired.spkiSha256) {
+        this.paired = { ...this.paired, spkiSha256: auth.spkiSha256 }
+        this.pinCertificate(auth.spkiSha256)
+      }
+      this.paired.lastSeen = Date.now()
+      this.pairingStore.set(this.config.id, this.paired)
+      this.sessionTicket = auth.ticket
+
+      const fingerprints = this.activeFingerprints()
+      if (fingerprints.length === 0 && !this.config.trustedCert) {
+        throw new Error(NO_FINGERPRINT)
+      }
+      const url = wtUrl(this.config.host, this.config.port, this.sessionTicket)
+      debugLog('Connecting to', wtUrl(this.config.host, this.config.port), fingerprints.length ? `(${fingerprints.length} pinned certificate hash(es))` : '(trusted certificate)')
       await this.transport.connect({ url, fingerprints })
+      this.sessionTicket = ''
       this.connecting = false
       if (this.destroyed) {
         this.transport.close()
@@ -856,9 +911,7 @@ export class StreamPanel {
       this.lastError = ''
       this.everConnected = true
       this.authenticated = true
-      // Revealing helps fix a typo; it must not outlast the token working, or
-      // a later gate (possibly auto-revealed, unattended) shows it in clear.
-      this.tokenShown = false
+      this.pairingShown = false
       this.cbs.onOutcome?.(true)
       this.setStatus('connected')
       // The agent pushes `displays` unprompted right after connecting; this
@@ -867,20 +920,28 @@ export class StreamPanel {
       this.maybeStart()
     } catch (e) {
       this.connecting = false
+      this.sessionTicket = ''
       if (this.destroyed) return
-      const msg = `Connection failed: ${redactToken((e as Error).message)}`
+      if (e instanceof AgentHttpError && e.status === 401) {
+        this.pairingStore.delete(this.config.id)
+        this.paired = undefined
+        this.transport.close()
+        this.lastError = 'This device is unknown or was unpaired on the agent.'
+        this.cbs.onError('Pair again: this device is unknown or was unpaired on the agent')
+        this.cbs.onOutcome?.(false)
+        this.askPairing('again')
+        return
+      }
+      const msg = `Connection failed: ${redactTicket((e as Error).message)}`
       debugLog(msg)
       if (this.authenticated) {
         this.scheduleReconnect(msg)
         return
       }
-      // A token that has never worked is not worth retrying on a timer: a
-      // refusal looks like any other failed handshake, so the user decides.
       this.transport.close()
-      this.lastError = msg.replace(/^Connection failed: /, '')
       this.cbs.onError(msg)
       this.cbs.onOutcome?.(false)
-      this.askToken('failed')
+      this.fail(msg.replace(/^Connection failed: /, ''))
     }
   }
 
@@ -907,7 +968,9 @@ export class StreamPanel {
   // reverse proxy, has no cert manager and no fingerprint to pin.
   private activeFingerprints(): string[] {
     if (this.config.trustedCert) return []
-    return this.config.fingerprints.filter(isValidFingerprint)
+    const configured = this.config.fingerprints.filter(isValidFingerprint)
+    if (configured.length) return configured
+    return this.paired && isValidFingerprint(this.paired.spkiSha256) ? [this.paired.spkiSha256] : []
   }
 
   // Idempotent: `wt.closed` rejecting and the failed `connect()` await both
@@ -933,8 +996,7 @@ export class StreamPanel {
     if (this.attempt >= RECONNECT_MAX_ATTEMPTS) {
       debugLog('Giving up after', this.attempt, 'reconnect attempts')
       this.cbs.onError(`${reason}; gave up after ${this.attempt} reconnect attempts`)
-      this.cbs.onOutcome?.(false)
-      this.askToken('lost')
+      this.fail(`${reason.replace(/^Connection failed: /, '')}; gave up after ${this.attempt} reconnect attempts`)
       return
     }
 
@@ -1126,8 +1188,8 @@ export class StreamPanel {
     this.menu.close(false)
     this.picker.pop.close(false)
     if (this.keysLocked) keyboardApi()?.unlock?.()
-    this.tokenDraft = ''
-    this.sessionToken = ''
+    this.pairingDraft = ''
+    this.sessionTicket = ''
     this.input.detach()
     this.transport.close()
     this.decoder.close()
@@ -1137,9 +1199,9 @@ export class StreamPanel {
 }
 
 // Browsers can echo the connect URL in an error (an invalid one, say); its
-// token query must reach neither the log nor the screen.
-function redactToken(text: string): string {
-  return text.replace(/([?&]token=)[^&#\s'"]*/gi, '$1[redacted]')
+// ticket query must reach neither the log nor the screen.
+function redactTicket(text: string): string {
+  return text.replace(/([?&]ticket=)[^&#\s'"]*/gi, '$1[redacted]')
 }
 
 function progress(): HTMLElement {

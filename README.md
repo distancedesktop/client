@@ -17,21 +17,20 @@ npm run build    # static bundle in dist/
 Serve `dist/` from any static host. WebTransport requires a secure context, so
 use `https://` (or `localhost`) when serving it.
 
-Add a connection with the agent's host, port (`52020` by default) and the
-SHA-256 certificate fingerprint the agent prints on startup.
+Add a connection with only the agent's host or IP. The WebTransport port
+defaults to `52020`; pairing and authentication use the agent HTTPS port
+(`52022` by default).
 
-Every connection also needs the agent's **viewer token**: the agent refuses
-viewers without it. Show it on the agent machine with
-`distance-agent --print-token`. The token is not part of a saved connection:
-the client asks for it each time you open one, before connecting, and sends it
-as `?token=` on the WebTransport URL (browsers cannot set headers on a
-WebTransport CONNECT). It is kept only in memory for that viewing session,
-where automatic reconnects reuse it, and is never written to local storage or
-the connection log. If the first connect fails, or reconnects run out, the
-client asks again with what you typed still filled in. Changing a connection's
-address or certificate starts a new session, which asks for the token again.
-Tokens saved with hosts by older clients are scrubbed from local storage on
-the next load.
+On the first connect the client asks for the six-digit code printed by
+`distance-agent pair`. The code is the password for a SPAKE2 exchange and is
+never sent directly or stored. Pairing stores the agent's Ed25519 public key
+and pinned certificate hash; the client's long-term Ed25519 private key is a
+non-extractable WebCrypto key in IndexedDB. Later connects use a signed
+challenge/response to receive a short-lived, single-use ticket, which is sent
+as `?ticket=` on the WebTransport URL (browsers cannot set headers on a
+WebTransport CONNECT). Tickets are kept only in memory. If the agent answers
+`401` for the device, the client shows **Pair again**. Viewer tokens saved by
+older clients are scrubbed from local storage on the next load.
 
 Once connected, the client streams the agent's first display straight away;
 the toolbar's display picker switches displays, and the ⋯ menu holds input
@@ -42,20 +41,23 @@ local storage. Audio, microphone, clipboard, gamepad and decoder choices are
 stored for later but marked as not supported yet: the agent protocol has no
 messages for them.
 
-Choose **Trusted CA** instead of a fingerprint only when the agent
-presents a **CA-trusted** certificate — served through a reverse proxy, or run
-with `--cert`/`--key` pointing at a real certificate for that hostname. That mode
-omits `serverCertificateHashes` entirely and relies on normal browser PKI
-validation, so a self-signed certificate supplied via `--cert`/`--key` will be
-rejected.
+## Pairing protocol notes and browser limits
 
-For a self-signed certificate, keep the fingerprint. The agent only prints it
-with `--fingerprint` when it manages its own certificate; for a custom one,
-compute it from the DER bytes:
+The implementation uses RFC 9382 SPAKE2 points for edwards25519, with the
+project-specific scalar and transcript encodings documented in
+`src/pairing/spake2.ts` and vectors in `testdata/pairing_vectors.json`.
+`testdata/spake2-reference` is the tiny Go/filippo.io-edwards25519 reference
+that generates them.
 
-```bash
-openssl x509 -in cert.pem -outform der | openssl dgst -sha256
-```
+Two parts of the ideal pairing design cannot be implemented literally by a
+pure-browser client: `fetch` cannot disable certificate verification for the
+first self-signed HTTPS pairing request, and WebTransport
+`serverCertificateHashes` pins the hash of the whole certificate rather than
+only its SPKI. The client therefore treats the pinned value received during
+pairing as the certificate hash expected by WebTransport. Pairing endpoints
+must additionally be reachable in a way the browser trusts (for development,
+a local trusted shim/proxy or a CA-trusted deployment) unless the runtime
+provides a native certificate-verification escape hatch.
 
 ## Protocol
 

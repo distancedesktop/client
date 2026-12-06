@@ -11,9 +11,9 @@ export const DEFAULT_PORT = 52020
 // gap between client sessions.
 const MAX_FINGERPRINTS = 4
 
-// Viewer tokens are never persisted: StreamPanel asks for one at connect time
-// and keeps it in memory. Older clients stored it with the host, so it is
-// scrubbed from storage on load and stripped defensively on every save.
+// Viewer tokens were never persisted and pairing has removed them entirely.
+// Older clients stored one with the host, so it is scrubbed from storage on
+// load and stripped defensively on every save.
 function withoutToken(conn: ConnectionConfig): ConnectionConfig {
   const copy: Record<string, unknown> = { ...conn }
   delete copy.token
