@@ -116,16 +116,16 @@ export async function pairWithAgent(
     throw new Error('pairing confirmation failed')
   }
   const plaintext = await openSealed(keys.seal, b64urlDecode(finishResponse.sealed))
-  if (plaintext.length !== 64) throw new Error('agent pairing payload is malformed')
+  if (plaintext.length !== 96) throw new Error('agent pairing payload is malformed')
   const agentPublicKey = plaintext.slice(0, 32)
   const spki = plaintext.slice(32, 64)
-  const info = await readAgentInfo(endpoints)
+  const certificate = plaintext.slice(64, 96)
   return {
     pairing: {
       agentDeviceId: deviceIdForPublicKey(agentPublicKey),
       agentPublicKey: b64urlEncode(agentPublicKey),
       spkiSha256: bytesToHex(spki),
-      certificateSha256: info.certificateSha256,
+      certificateSha256: bytesToHex(certificate),
       clientName,
       pairedAt: Date.now()
     }
@@ -147,14 +147,16 @@ export async function authenticateAgent(
   const nonce = b64urlDecode(challenge.nonce)
   if (nonce.length !== 32) throw new Error('agent auth nonce is malformed')
 
-  // Browsers cannot inspect the peer TLS certificate, so the agent exposes
-  // the current SPKI and certificate hashes at /api/info. The Ed25519
-  // challenge signature below authenticates the SPKI value against the paired
-  // agent identity; the certificate hash is only the WebTransport pin.
-  const info = await readAgentInfo(endpoints)
-  const spki = hexToBytes(info.spkiSha256)
+  if (!/^[0-9a-f]{64}$/.test(paired.spkiSha256) || !/^[0-9a-f]{64}$/.test(paired.certificateSha256)) {
+    throw new Error('stored agent certificate pins are malformed')
+  }
+  const spki = hexToBytes(paired.spkiSha256)
+  const certificate = hexToBytes(paired.certificateSha256)
 
-  const signed = concatBytes(AUTH_CONTEXT, nonce, spki)
+  // distance-auth-v1 signs the nonce plus the certificate pins sealed into the
+  // original pairing exchange. Fresh /api/info values are deliberately not
+  // trusted here: a different certificate must fail auth until re-pairing.
+  const signed = concatBytes(AUTH_CONTEXT, nonce, spki, certificate)
   const agentPublicKey = b64urlDecode(paired.agentPublicKey)
   let agentValid = false
   try {
@@ -171,20 +173,7 @@ export async function authenticateAgent(
   if (typeof response.ticket !== 'string' || response.ticket.length === 0) {
     throw new Error('agent returned a malformed auth response')
   }
-  return { ticket: response.ticket, spkiSha256: info.spkiSha256, certificateSha256: info.certificateSha256 }
-}
-
-async function readAgentInfo(endpoints: PairingEndpoints): Promise<{ spkiSha256: string, certificateSha256: string }> {
-  const info = await endpoints.get('/api/info') as { spki_hash?: unknown, fingerprint?: unknown }
-  if (typeof info.spki_hash !== 'string' || typeof info.fingerprint !== 'string') {
-    throw new Error('agent returned a malformed certificate info response')
-  }
-  const spkiSha256 = info.spki_hash.toLowerCase()
-  const certificateSha256 = info.fingerprint.toLowerCase()
-  if (!/^[0-9a-f]{64}$/.test(spkiSha256) || !/^[0-9a-f]{64}$/.test(certificateSha256)) {
-    throw new Error('agent auth certificate hash is malformed')
-  }
-  return { spkiSha256, certificateSha256 }
+  return { ticket: response.ticket, spkiSha256: paired.spkiSha256, certificateSha256: paired.certificateSha256 }
 }
 
 async function responseError(res: Response): Promise<string> {

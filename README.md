@@ -52,10 +52,12 @@ the transcript is the exact length-prefixed sequence documented in
 the compressed shared point is the HKDF input. `testdata/pairing_vectors.json`
 is the same vector committed by the agent, and the tiny
 Go/filippo.io-edwards25519 reference in `testdata/spake2-reference` pin these
-details. During authentication the client reads the current `spki_hash` and
-certificate fingerprint from the agent's `/api/info`, verifies the paired
-agent identity's signature over the SPKI value, and uses the certificate
-fingerprint only as the WebTransport pin.
+details. Pairing seals the agent's SPKI and whole-certificate hashes into the
+paired metadata. During authentication both signatures cover
+`distance-auth-v1 || nonce || pinned_spki_sha256 || pinned_certificate_sha256`;
+fresh `/api/info` values are not trusted for auth, and a rotated or mismatched
+certificate requires re-pairing in v1. The pinned certificate hash is also the
+WebTransport pin.
 
 Two parts of the ideal pairing design cannot be implemented literally by a
 pure-browser client: `fetch` cannot disable certificate verification for the

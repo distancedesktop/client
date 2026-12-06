@@ -48,6 +48,11 @@ type vectorFile struct {
 	ClientPubkey       string `json:"client_pubkey"`
 	AgentPubkey        string `json:"agent_pubkey"`
 	AgentSPKIHash      string `json:"agent_tls_cert_spki_sha256_hex"`
+	AgentCertHash      string `json:"agent_tls_cert_sha256_hex"`
+	AuthNonce          string `json:"auth_nonce_hex"`
+	AuthMessage        string `json:"auth_message_hex"`
+	AgentAuthSig       string `json:"agent_auth_sig"`
+	ClientAuthSig      string `json:"client_auth_sig"`
 	ConfirmA           string `json:"confirm_A"`
 	ConfirmB           string `json:"confirm_B"`
 	SealedClient       string `json:"sealed_client"`
@@ -186,8 +191,12 @@ func main() {
 	clientNonce := fixedBytes(12, 0xa0)
 	agentNonce := fixedBytes(12, 0xb0)
 	spki := fixedBytes(32, 0xc0)
-	clientPub := ed25519.NewKeyFromSeed(clientSeed).Public().(ed25519.PublicKey)
-	agentPub := ed25519.NewKeyFromSeed(agentSeed).Public().(ed25519.PublicKey)
+	cert := fixedBytes(32, 0xd0)
+	authNonce := fixedBytes(32, 0xe0)
+	clientPriv := ed25519.NewKeyFromSeed(clientSeed)
+	agentPriv := ed25519.NewKeyFromSeed(agentSeed)
+	clientPub := clientPriv.Public().(ed25519.PublicKey)
+	agentPub := agentPriv.Public().(ed25519.PublicKey)
 	code := "123456"
 	clientName := "Vector Client"
 	sessionID := "AAECAwQFBgcICQoLDA0ODw"
@@ -204,7 +213,8 @@ func main() {
 	kSeal := hkdfSHA256(sharedClient, []byte("distance-pair-v1"), []byte("seal"), 32)
 	tr := transcript(msgA, clientName, sessionID, msgB)
 	clientPlaintext := append(append([]byte(nil), clientPub...), []byte(clientName)...)
-	agentPlaintext := append(append([]byte(nil), agentPub...), spki...)
+	agentPlaintext := append(append(append([]byte(nil), agentPub...), spki...), cert...)
+	authMessage := append(append(append([]byte("distance-auth-v1"), authNonce...), spki...), cert...)
 
 	out := vectorFile{
 		Description:        "distance-pair-v1 SPAKE2-edwards25519 interop vector",
@@ -230,6 +240,11 @@ func main() {
 		ClientPubkey:       b64.EncodeToString(clientPub),
 		AgentPubkey:        b64.EncodeToString(agentPub),
 		AgentSPKIHash:      hex.EncodeToString(spki),
+		AgentCertHash:      hex.EncodeToString(cert),
+		AuthNonce:          hex.EncodeToString(authNonce),
+		AuthMessage:        hex.EncodeToString(authMessage),
+		AgentAuthSig:       b64.EncodeToString(ed25519.Sign(agentPriv, authMessage)),
+		ClientAuthSig:      b64.EncodeToString(ed25519.Sign(clientPriv, authMessage)),
 		ConfirmA:           b64.EncodeToString(confirmMAC(kConfirm, "A", tr)),
 		ConfirmB:           b64.EncodeToString(confirmMAC(kConfirm, "B", tr)),
 		SealedClient:       b64.EncodeToString(seal(kSeal, clientNonce, clientPlaintext)),

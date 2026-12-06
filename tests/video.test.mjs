@@ -415,6 +415,7 @@ const agentPublic = ed25519.getPublicKey(agentSecret)
 const pairedSpkiBytes = hexToBytes('aa'.repeat(32))
 const pairedSpkiHex = 'aa'.repeat(32)
 const pairedCertHex = 'bb'.repeat(32)
+const pairedCertBytes = hexToBytes(pairedCertHex)
 
 function authEndpoints(ticketPrefix = 'ticket') {
   const state = { calls: [], tickets: 0, nonce: new Uint8Array(32) }
@@ -428,11 +429,11 @@ function authEndpoints(ticketPrefix = 'ticket') {
       state.calls.push({ path, body: structuredClone(body) })
       if (path === '/auth/v1/challenge') {
         state.nonce = new Uint8Array(32).fill(state.tickets + 1)
-        const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes), agentSecret)
+        const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes, pairedCertBytes), agentSecret)
         return { nonce: b64urlEncode(state.nonce), agent_sig: b64urlEncode(sig) }
       }
       if (path === '/auth/v1/response') {
-        const signed = concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes)
+        const signed = concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes, pairedCertBytes)
         if (!ed25519.verify(b64urlDecode(body.sig), signed, testIdentity.publicKey)) throw new Error('bad client signature')
         return { ticket: `${ticketPrefix}-${++state.tickets}` }
       }
@@ -525,7 +526,7 @@ test('pairing gate: a different paired agent shows Pair again without erasing th
     if (path !== '/auth/v1/challenge') return post(path, body)
     endpoints.state.calls.push({ path, body: structuredClone(body) })
     endpoints.state.nonce = new Uint8Array(32).fill(9)
-    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), endpoints.state.nonce, pairedSpkiBytes), replacementSecret)
+    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), endpoints.state.nonce, pairedSpkiBytes, pairedCertBytes), replacementSecret)
     return { nonce: b64urlEncode(endpoints.state.nonce), agent_sig: b64urlEncode(sig) }
   }
   const { panel, statuses } = gatedPanel(async () => {
