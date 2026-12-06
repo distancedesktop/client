@@ -540,6 +540,7 @@ export class StreamPanel {
     try {
       this.identity ??= await loadIdentity()
       const result = await pairWithAgent(this.agentEndpoints(), this.identity, code, defaultClientName())
+      if (this.destroyed) return
       this.paired = result.pairing
       this.pairingStore.set(this.config.id, result.pairing)
       this.pinCertificate(result.pairing.certificateSha256)
