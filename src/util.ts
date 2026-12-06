@@ -23,7 +23,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 export function formatBitrate(bps: number): string {
   if (bps < 1000) return `${bps.toFixed(0)} bps`
   if (bps < 1_000_000) return `${(bps / 1000).toFixed(0)} kbps`
-  return `${(bps / 1_000_000).toFixed(2)} Mbps`
+  return `${(bps / 1_000_000).toFixed(1)} Mbps`
 }
 
 let toastTimer: number | undefined

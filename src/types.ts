@@ -35,7 +35,8 @@ export type InputMessage =
   | { type: 'input'; kind: 'touch'; id: number; x: number; y: number; phase: 'start' | 'move' | 'end' }
 
 // Client -> Server. `codec` and `bitrate` are accepted by the agent's `start`
-// handler even though AGENTS.md documents only display_id/fps.
+// handler even though AGENTS.md documents only display_id/fps. The client
+// sends `bitrate` in bits per second, and omits it to leave the rate to the agent.
 export type ClientMessage =
   | { type: 'list-displays' }
   | { type: 'start'; display_id: number; fps?: number; codec?: string; bitrate?: number }
@@ -48,8 +49,9 @@ export type ClientMessage =
 //   sessions subscribed to a live stream).
 // - `displays` also arrives unsolicited right after the connect-time
 //   fingerprint, before any `list-displays` request.
-// - `stream-ended` is synthesized locally when the WebTransport session drops;
-//   the agent never sends it.
+// - `stream-ended` means the agent's stream itself ended; the WebTransport
+//   session is still alive. Transport drops are reported to the UI as the
+//   client-internal `transport-closed` instead.
 // - `pong` is NOT IMPLEMENTED SERVER-SIDE: session.go has no `ping` case, so a
 //   ping is answered with {"type":"error","message":"unknown type: ping"}.
 export type ServerMessage =
@@ -61,7 +63,7 @@ export type ServerMessage =
   | { type: 'fingerprint-refresh'; algorithm: string; fingerprint: string }
   | { type: 'pong'; t: number }
 
-export type ControlMessage = ServerMessage
+export type ControlMessage = ServerMessage | { type: 'transport-closed' }
 
 // Connect payload as encoded in a QR / paste blob by the agent's web UI.
 export interface ConnectPayload {

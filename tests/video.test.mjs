@@ -14,8 +14,13 @@ registerHooks({
 })
 const { StreamPanel } = await import('../src/ui/stream.ts')
 const { Transport } = await import('../src/transport.ts')
-const { loadConnections, saveConnections, appendFingerprint, splitHostPort } = await import('../src/ui/sidebar.ts')
+const { loadConnections, saveConnections, appendFingerprint, splitHostPort, describeSeen, recordOutcome, forgetHistory, loadHistory } = await import('../src/store.ts')
 const { getDebugLogs } = await import('../src/util.ts')
+const { DEFAULTS, parseSettings, loadSettings, bitrateBps } = await import('../src/settings.ts')
+const { ConnectionHealth, poorMetric } = await import('../src/ui/health.ts')
+const { chord, SHORTCUTS } = await import('../src/ui/shortcuts.ts')
+const { filterCommands } = await import('../src/ui/palette.ts')
+const { displayNumber, layoutDisplays } = await import('../src/ui/displays.ts')
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -174,15 +179,15 @@ test('start resets before sending; late started preserves the IDR and reset wait
       Object.assign(panel, {
         decoder: d,
         selectedDisplayId: 0,
-        inputEnabled: true,
+        prefs: { ...DEFAULTS },
         input: { attach() {}, detach() {} },
         stats: { update: size => sizes.push(size) },
         cbs: { onStatusChange: status => statuses.push(status) },
-        updateToolbar() {},
+        render() {},
         transport: {
           start(displayId, options) {
             assert.equal(displayId, 0)
-            assert.equal(options.fps, 60)
+            assert.deepEqual(options, { fps: 60 }, 'an automatic bitrate is left to the agent')
             d.feedFrame(delta)
             assert.equal(MockVideoDecoder.chunks.length, 0, 'reset must wait for an IDR')
             const started = () => panel.handleMessage({ type: 'started', codec: 'h264', width: 1920, height: 1080 })
@@ -195,7 +200,7 @@ test('start resets before sending; late started preserves the IDR and reset wait
       })
       panel.startStream()
       assert.deepEqual(MockVideoDecoder.chunks.map(c => c.type), ['key', 'delta'])
-      assert.deepEqual(sizes, [{ width: 1920, height: 1080 }])
+      assert.deepEqual(sizes.map(v => [v.width, v.height, v.codec, v.targetFps]), [[1920, 1080, 'h264', 60]])
       assert.deepEqual(statuses, ['streaming'])
       assert.equal(panel.streaming, true)
       d.close()
@@ -356,73 +361,34 @@ function walk(node, out = []) {
   return out
 }
 
-test('FPS updates refresh the streaming label without replacing Stop or input controls', () => {
-  const previousDocument = globalThis.document
-  globalThis.document = {
-    createElement: tag => new FakeElement(tag),
-    createElementNS: (_ns, tag) => new FakeElement(tag),
-    fullscreenElement: null,
-    activeElement: null
-  }
+test('FPS ticks update the stats overlay without re-rendering the session', () => {
   const panel = Object.create(StreamPanel.prototype)
   const updates = []
-  Object.assign(panel, {
-    streaming: true,
-    live: true,
-    inputEnabled: true,
-    status: 'streaming',
-    displays: [{ id: 0, width: 1920, height: 1080, x: 0, y: 0, refresh_rate: 60 }],
-    selectedDisplayId: 0,
-    config: { id: 'c', name: 'Desk', host: 'desk', port: 52020, fingerprints: [] },
-    cbs: {},
-    decoder: { currentFps: 0 },
-    stats: { update: value => updates.push(value), isVisible: true },
-    stateLabel: new FakeElement('span'),
-    metaLabel: new FakeElement('span'),
-    body: new FakeElement('div'),
-    controls: new FakeElement('div')
-  })
-  try {
-    panel.renderControls()
-    const controls = [...panel.body.children]
-    const nodes = walk(panel.body)
-    const stop = nodes.find(n => n.tagName === 'button' && n.textContent === 'Stop')
-    const input = nodes.find(n => n.tagName === 'label' && n.textContent === 'Control input')
-    assert.ok(stop, 'Stop is rendered while streaming')
-    assert.ok(input, 'the input toggle is rendered while streaming')
-    assert.equal(panel.stateLabel.textContent, 'Streaming')
-    assert.equal(panel.metaLabel.textContent, '0 fps')
-    for (const fps of [60, 59, 0]) {
-      panel.updateFps(fps)
-      assert.equal(panel.metaLabel.textContent, `${fps} fps`)
-      assert.deepEqual(updates.at(-1), { fps })
-      assert.ok(panel.body.children.length === controls.length && panel.body.children.every((c, i) => c === controls[i]),
-        'controls are not rebuilt on an fps tick')
-      assert.ok(walk(panel.body).includes(stop) && walk(panel.body).includes(input))
-    }
-    panel.streaming = false
-    panel.updateFps(30)
-    assert.equal(panel.metaLabel.textContent, '0 fps')
-    assert.deepEqual(updates.at(-1), { fps: 30 })
-  } finally {
-    if (previousDocument === undefined) delete globalThis.document
-    else globalThis.document = previousDocument
+  let renders = 0
+  Object.assign(panel, { stats: { update: v => updates.push(v) }, render: () => renders++ })
+  for (const fps of [60, 59, 0]) {
+    panel.updateFps(fps)
+    assert.deepEqual(updates.at(-1), { fps })
   }
+  assert.equal(renders, 0, 'the toolbar and menus are not rebuilt on an fps tick')
 })
 
-test('unsupported fullscreen clears the switch instead of leaving a false state', () => {
+test('unsupported fullscreen leaves the fullscreen control unpressed', () => {
   const previousDocument = globalThis.document
   globalThis.document = {
     documentElement: {},
     fullscreenElement: null,
-    getElementById: () => null
+    getElementById: () => null,
+    createElementNS: (_ns, tag) => new FakeElement(tag)
   }
   const panel = Object.create(StreamPanel.prototype)
-  const box = { checked: true }
-  panel.fullscreenSwitch = box
+  const btn = new FakeElement('button')
+  btn.setAttribute('aria-pressed', 'true')
+  Object.assign(panel, { fsBtn: btn, menu: { refresh() {} } })
   try {
     panel.setFullscreen(true)
-    assert.equal(box.checked, false)
+    assert.equal(btn.getAttribute('aria-pressed'), 'false')
+    assert.equal(btn.getAttribute('aria-label'), 'Fullscreen')
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
@@ -439,7 +405,7 @@ function gatedPanel(connect) {
     transport: { connect, close() {}, listDisplays() {} },
     decoder: { reset() {} },
     input: { detach() {} },
-    updateToolbar() {},
+    render() {},
     status: 'connecting',
     attempt: 0,
     connecting: false,
@@ -496,7 +462,7 @@ test('token gate: no connect before a token, first failure keeps the draft, reco
 
     // A drop after the token worked reconnects with it, without the gate.
     refuse = true
-    panel.handleMessage({ type: 'stream-ended' })
+    panel.handleMessage({ type: 'transport-closed' })
     assert.equal(statuses.at(-1), 'reconnecting')
     timers.shift()()
     await tick()
@@ -508,7 +474,7 @@ test('token gate: no connect before a token, first failure keeps the draft, reco
 
     // Once retries run out, back to the gate with the draft intact.
     refuse = true
-    panel.handleMessage({ type: 'stream-ended' })
+    panel.handleMessage({ type: 'transport-closed' })
     while (timers.length) {
       timers.shift()()
       await tick()
@@ -554,7 +520,7 @@ test('token gate: a browser error echoing the URL never puts the token in the lo
   }
 })
 
-test('token gate renders as session controls with the draft and fitting actions', () => {
+test('token gate panel keeps the draft, masks it, and fits its actions to why it is up', () => {
   const previousDocument = globalThis.document
   globalThis.document = {
     createElement: tag => new FakeElement(tag),
@@ -566,41 +532,344 @@ test('token gate renders as session controls with the draft and fitting actions'
     status: 'token',
     tokenDraft: 'half-typed',
     lastError: 'Opening handshake failed.',
-    cbs: { onShowLog() {} },
-    stateLabel: new FakeElement('span'),
-    metaLabel: new FakeElement('span'),
-    body: new FakeElement('div'),
-    controls: new FakeElement('div')
+    cbs: { onShowLog() {}, onBack() {} },
+    center: new FakeElement('div'),
+    announce: new FakeElement('div'),
+    panelKey: ''
   })
   try {
-    for (const [gate, label, submit] of [
-      ['enter', 'Viewer token required', 'Connect'],
+    for (const [gate, title, submit] of [
+      ['enter', 'Desk', 'Connect'],
       ['failed', 'Couldn\u2019t connect', 'Connect'],
       ['lost', 'Connection lost', 'Reconnect']
     ]) {
       panel.gate = gate
-      panel.renderControls()
-      const nodes = walk(panel.body)
+      panel.renderPanel()
+      const nodes = walk(panel.center)
       const input = nodes.find(n => n.tagName === 'input')
-      assert.equal(panel.stateLabel.textContent, label)
-      assert.equal(panel.controls.dataset.gate, gate)
+      assert.equal(nodes.find(n => n.tagName === 'h2').textContent, title)
+      assert.equal(panel.announce.textContent, title)
       assert.equal(input.value, 'half-typed')
       assert.equal(input.getAttribute('type'), 'password')
-      assert.equal(input.readOnly, false)
-      assert.ok(nodes.some(n => n.tagName === 'button' && n.textContent === submit))
-      const text = panel.body.textContent
+      assert.equal(input.getAttribute('autocomplete'), 'off')
+      assert.ok(nodes.some(n => n.tagName === 'button' && n.attributes.type === 'submit' && n.textContent.startsWith(submit)))
+      const text = panel.center.textContent
       assert.equal(text.includes('Opening handshake failed.'), gate !== 'enter')
+      assert.match(text, /Not saved/)
       if (gate === 'failed') assert.match(text, /viewer token, host, port and certificate/)
     }
     panel.status = 'connecting'
     panel.gate = 'failed'
-    panel.renderControls()
-    const busy = walk(panel.body).find(n => n.tagName === 'input')
-    assert.equal(panel.stateLabel.textContent, 'Connecting\u2026')
-    assert.equal(busy.readOnly, true, 'the field stays in place but read-only while connecting')
-    assert.equal(busy.value, 'half-typed')
+    panel.renderPanel()
+    const nodes = walk(panel.center)
+    assert.equal(nodes.find(n => n.tagName === 'h2').textContent, 'Connecting')
+    assert.equal(nodes.some(n => n.tagName === 'input'), false, 'connecting shows progress, not the field')
+    assert.ok(nodes.some(n => n.attributes.role === 'progressbar'))
+    assert.equal(panel.tokenDraft, 'half-typed', 'the draft waits in memory in case the attempt fails')
+    assert.equal(panel.center.textContent.includes('half-typed'), false)
   } finally {
     if (previousDocument === undefined) delete globalThis.document
     else globalThis.document = previousDocument
   }
+})
+
+// A connected StreamPanel with a recording transport, for auto-start, display
+// switching and session settings.
+function sessionPanel() {
+  const panel = Object.create(StreamPanel.prototype)
+  const sent = []
+  const statuses = []
+  const calls = { attach: 0, detach: 0, reset: 0 }
+  Object.assign(panel, {
+    config: { id: 'c', name: 'Desk', host: 'desk.local', port: 52020, fingerprints: ['a'.repeat(64)] },
+    cbs: { onStatusChange: status => statuses.push(status), onError() {} },
+    transport: {
+      connected: true,
+      start: (display_id, opts) => sent.push({ type: 'start', display_id, ...opts }),
+      stop: () => sent.push({ type: 'stop' }),
+      listDisplays: () => sent.push({ type: 'list-displays' }),
+      send: msg => sent.push(msg)
+    },
+    decoder: { configure() {}, reset: () => calls.reset++ },
+    input: { attach: () => calls.attach++, detach: () => calls.detach++ },
+    stats: { update() {} },
+    stage: { dataset: {} },
+    canvas: { style: { setProperty() {} } },
+    picker: { pop: { close() {} } },
+    menu: { refresh() {} },
+    render() {},
+    prefs: { ...DEFAULTS },
+    displays: [],
+    selectedDisplayId: 0,
+    status: 'connected',
+    pendingStops: 0,
+    halt: null
+  })
+  return { panel, sent, statuses, calls }
+}
+
+const d1 = { id: 7, width: 2560, height: 1440, x: 0, y: 0, refresh_rate: 60 }
+const d2 = { id: 9, width: 1920, height: 1080, x: 2560, y: 200, refresh_rate: 60 }
+const started = { type: 'started', codec: 'h264', width: 2560, height: 1440 }
+
+function withDocument(doc, fn) {
+  const previous = globalThis.document
+  globalThis.document = doc
+  try { return fn() } finally {
+    if (previous === undefined) delete globalThis.document
+    else globalThis.document = previous
+  }
+}
+
+test('connecting streams the first display without a start step, once', () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const { panel, sent, statuses } = sessionPanel()
+  try {
+    panel.handleMessage({ type: 'displays', displays: [d1, d2] })
+    assert.deepEqual(sent, [{ type: 'start', display_id: 7, fps: 60 }])
+    panel.handleMessage({ type: 'displays', displays: [d1, d2] })
+    assert.equal(sent.length, 1, 'a second display list while starting does not start again')
+    panel.handleMessage(started)
+    assert.equal(statuses.at(-1), 'streaming')
+    panel.handleMessage({ type: 'displays', displays: [d1, d2] })
+    assert.equal(sent.length, 1, 'display probes while streaming never restart the stream')
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('no displays halts instead of spinning; an agent refusal to start shows on the panel', () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  try {
+    const { panel, sent } = sessionPanel()
+    panel.handleMessage({ type: 'displays', displays: [] })
+    assert.equal(sent.length, 0)
+    assert.match(panel.halt.title, /No displays/)
+
+    const second = sessionPanel()
+    second.panel.handleMessage({ type: 'displays', displays: [d1] })
+    second.panel.handleMessage({ type: 'error', message: 'capture failed' })
+    assert.equal(second.panel.starting, false)
+    assert.equal(second.panel.halt.detail, 'capture failed')
+    assert.equal(second.panel.halt.resume, true)
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('picking a display restarts the stream on it; the restart\'s own stopped is not a halt', () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const { panel, sent, calls } = sessionPanel()
+  try {
+    panel.handleMessage({ type: 'displays', displays: [d1, d2] })
+    panel.handleMessage(started)
+    sent.length = 0
+    panel.switchDisplay(9)
+    assert.deepEqual(sent, [{ type: 'stop' }, { type: 'start', display_id: 9, fps: 60 }])
+    assert.ok(calls.detach > 0, 'input is released while the stream restarts')
+    panel.handleMessage({ type: 'stopped' })
+    assert.equal(panel.halt, null)
+    panel.handleMessage({ ...started, width: 1920, height: 1080 })
+    assert.equal(panel.streaming, true)
+    panel.switchDisplay(9)
+    assert.equal(sent.length, 2, 'the display already streaming is not restarted')
+
+    // A stop the client did not ask for leaves the session halted, resumable.
+    const resets = calls.reset
+    panel.handleMessage({ type: 'stopped' })
+    assert.equal(panel.streaming, false)
+    assert.equal(panel.halt.title, 'Stream stopped')
+    assert.equal(calls.reset, resets + 1)
+    assert.deepEqual(sent.at(-1), { type: 'list-displays' })
+    panel.handleMessage({ type: 'displays', displays: [d1, d2] })
+    assert.equal(sent.filter(m => m.type === 'start').length, 1, 'nothing restarts until Resume')
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('stream-ended halts without reconnecting or restarting the stream', () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const { panel, sent, calls } = sessionPanel()
+  try {
+    panel.handleMessage({ type: 'displays', displays: [d1] })
+    panel.handleMessage(started)
+    sent.length = 0
+    panel.handleMessage({ type: 'stream-ended' })
+    assert.equal(panel.streaming, false)
+    assert.equal(panel.halt.title, 'Stream ended')
+    assert.equal(panel.halt.resume, true)
+    assert.equal(calls.reset, 1)
+    assert.deepEqual(sent, [{ type: 'list-displays' }], 'the live session only refreshes displays')
+    assert.equal(sent.some(m => m.type === 'start'), false)
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('bitrate and frame rate changes restart a running stream with the new values; scaling does not', () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const previousWindow = globalThis.window
+  globalThis.window = { devicePixelRatio: 2 }
+  const { panel, sent } = sessionPanel()
+  const zoom = []
+  panel.canvas = { style: { setProperty: (k, v) => zoom.push([k, v]) } }
+  try {
+    withDocument({ fullscreenElement: null }, () => {
+      panel.handleMessage({ type: 'displays', displays: [d1] })
+      panel.handleMessage(started)
+      sent.length = 0
+      panel.setPref('scaling', '1:1')
+      assert.equal(sent.length, 0)
+      assert.equal(panel.stage.dataset.scaling, '1:1')
+      assert.deepEqual(zoom.at(-1), ['zoom', '0.5'], '1:1 maps canvas pixels onto device pixels')
+      panel.setPref('bitrate', '25')
+      assert.deepEqual(sent, [{ type: 'stop' }, { type: 'start', display_id: 7, fps: 60, bitrate: 25_000_000 }])
+      panel.setPref('bitrate', '25')
+      assert.equal(sent.length, 2, 'an unchanged value does not restart')
+      panel.handleMessage({ type: 'stopped' })
+      panel.handleMessage(started)
+      panel.setPref('fps', 30)
+      assert.deepEqual(sent.slice(2), [{ type: 'stop' }, { type: 'start', display_id: 7, fps: 30, bitrate: 25_000_000 }])
+      assert.equal(DEFAULTS.fps, 60, 'session changes never touch the defaults')
+    })
+  } finally {
+    console.debug = previousDebug
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  }
+})
+
+test('input toggles filter by kind, and turning one off releases held keys first', () => {
+  const { panel, sent } = sessionPanel()
+  Object.assign(panel, { streaming: true, inputOn: true })
+  panel.input = {
+    attach() {},
+    // Losing capture releases what the host still holds, through the same path.
+    detach: () => panel.forwardInput({ type: 'input', kind: 'key', code: 'KeyA', down: false })
+  }
+  panel.setInput('keyboard', false)
+  assert.deepEqual(sent, [{ type: 'input', kind: 'key', code: 'KeyA', down: false }])
+  assert.equal(panel.prefs.keyboard, false)
+  assert.equal(panel.inputOn, true, 'mouse input is still captured')
+  panel.forwardInput({ type: 'input', kind: 'key', code: 'KeyB', down: true })
+  panel.forwardInput({ type: 'input', kind: 'mousedown', button: 0 })
+  assert.deepEqual(sent.slice(1), [{ type: 'input', kind: 'mousedown', button: 0 }])
+})
+
+test('send shortcut presses the chord and releases it in reverse, only when keyboard input may go out', () => {
+  assert.deepEqual(chord(['ShiftLeft', 'MetaLeft', 'Digit4']).map(m => `${m.code}:${m.down ? 'down' : 'up'}`), [
+    'ShiftLeft:down', 'MetaLeft:down', 'Digit4:down', 'Digit4:up', 'MetaLeft:up', 'ShiftLeft:up'
+  ])
+  for (const os of Object.keys(SHORTCUTS)) {
+    for (const s of SHORTCUTS[os].flat()) assert.ok(s.codes.length && s.codes.every(c => /^[A-Z]/.test(c)), `${os} ${s.label}`)
+  }
+  const { panel, sent } = sessionPanel()
+  assert.equal(panel.sendChord(['MetaLeft', 'Space']), false, 'nothing is sent before the stream runs')
+  panel.streaming = true
+  assert.equal(panel.sendChord(['MetaLeft', 'Space']), true)
+  assert.deepEqual(sent.map(m => [m.kind, m.code, m.down]), [
+    ['key', 'MetaLeft', true], ['key', 'Space', true], ['key', 'Space', false], ['key', 'MetaLeft', false]
+  ])
+  panel.prefs = { ...panel.prefs, keyboard: false }
+  assert.equal(panel.sendChord(['MetaLeft', 'Space']), false)
+  panel.prefs = { ...panel.prefs, keyboard: true }
+  panel.inputUnsupported = true
+  assert.equal(panel.sendChord(['MetaLeft', 'Space']), false)
+  assert.equal(sent.length, 4)
+})
+
+test('poor connection needs sustained media lag to appear and sustained recovery to clear', () => {
+  const h = new ConnectionHealth()
+  const good = { lagMs: 40 }
+  const bad = { lagMs: 900 }
+  const middling = { lagMs: 500 }
+  assert.equal(h.sample(bad), false)
+  assert.equal(h.sample(bad), false)
+  assert.equal(h.sample(good), false, 'a broken run starts over')
+  for (let i = 0; i < 2; i++) h.sample(bad)
+  assert.equal(h.sample(bad), true)
+  for (let i = 0; i < 10; i++) assert.equal(h.sample(middling), true, 'in-between samples hold the warning')
+  for (let i = 0; i < 4; i++) assert.equal(h.sample(good), true)
+  assert.equal(h.sample(good), false)
+  assert.deepEqual(poorMetric(bad), ['900', 'ms behind'])
+})
+
+test('settings fall back to defaults for anything unknown, and bitrate is sent in bits per second', () => {
+  assert.deepEqual(parseSettings(null), DEFAULTS)
+  const parsed = parseSettings({ fps: 30, bitrate: '999', scaling: '1:1', stats: 'loud', keyboard: 'yes', mouse: false, token: 'nope' })
+  assert.equal(parsed.fps, 30)
+  assert.equal(parsed.bitrate, 'auto')
+  assert.equal(parsed.scaling, '1:1')
+  assert.equal(parsed.stats, 'basic')
+  assert.equal(parsed.keyboard, true)
+  assert.equal(parsed.mouse, false)
+  assert.equal('token' in parsed, false)
+  assert.equal(bitrateBps('auto'), undefined)
+  assert.equal(bitrateBps('10'), 10_000_000)
+
+  const previousStorage = globalThis.localStorage
+  const store = { 'distance-stats': '0' }
+  globalThis.localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v } }
+  try {
+    assert.equal(loadSettings().stats, 'off', 'the old stats switch carries over')
+    store['distance-settings'] = JSON.stringify({ ...DEFAULTS, stats: 'detailed' })
+    assert.equal(loadSettings().stats, 'detailed')
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = previousStorage
+  }
+})
+
+test('home cards describe the last outcome; history holds only timestamps', () => {
+  const now = Date.UTC(2026, 11, 6, 12)
+  assert.equal(describeSeen(undefined, now), 'Never connected')
+  assert.equal(describeSeen({ ok: now - 2 * 3600e3 }, now), '2 h ago')
+  assert.equal(describeSeen({ ok: now - 5 * 86400e3, failed: now - 30 * 3600e3 }, now), 'Couldn\u2019t connect yesterday')
+  assert.equal(describeSeen({ ok: now - 60e3, failed: now - 3600e3 }, now), '1 min ago')
+  assert.equal(describeSeen({ ok: now - 21 * 86400e3 }, now), '3 weeks ago')
+
+  const previousStorage = globalThis.localStorage
+  const store = {}
+  globalThis.localStorage = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v } }
+  try {
+    recordOutcome('x', true, 1)
+    recordOutcome('x', false, 2)
+    assert.deepEqual(loadHistory(), { x: { ok: 1, failed: 2 } })
+    forgetHistory('x')
+    assert.deepEqual(loadHistory(), {})
+  } finally {
+    if (previousStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = previousStorage
+  }
+})
+
+test('palette search matches every term and hides search-only commands until typing', () => {
+  const cmds = [
+    { group: 'Desk', label: 'Keyboard input', run() {} },
+    { group: 'Send shortcut', label: 'Lock screen', detail: '\u2303 \u2318 Q', searchOnly: true, run() {} },
+    { group: 'Switch computer', label: 'Render box', detail: 'render.lan', run() {} }
+  ]
+  assert.deepEqual(filterCommands(cmds, '').map(c => c.label), ['Keyboard input', 'Render box'])
+  assert.deepEqual(filterCommands(cmds, 'lock').map(c => c.label), ['Lock screen'])
+  assert.deepEqual(filterCommands(cmds, 'render lan').map(c => c.label), ['Render box'])
+  assert.deepEqual(filterCommands(cmds, 'switch box').map(c => c.label), ['Render box'])
+  assert.deepEqual(filterCommands(cmds, 'nothing'), [])
+})
+
+test('displays are numbered and laid out by position', () => {
+  const left = { id: 99, width: 1920, height: 1080, x: -1920, y: 0, refresh_rate: 60 }
+  assert.equal(displayNumber([d1, left], 99), 1)
+  assert.equal(displayNumber([d1, left], 7), 2)
+  const { width, height, tiles } = layoutDisplays([d1, d2], 420, 138)
+  assert.ok(width <= 420 && height <= 138)
+  assert.ok(tiles[1].left > tiles[0].left + tiles[0].width - 1, 'the right display sits to the right')
+  assert.ok(tiles[1].top > 0, 'and lower, as arranged')
+  const mirrored = layoutDisplays([d1, { ...d2, x: 0, y: 0 }], 420, 138)
+  assert.equal(mirrored.tiles[1].top, 0, 'overlapping displays fall back to a row')
 })

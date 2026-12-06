@@ -10,15 +10,10 @@
   </head>
   <body>
     <div id="app">
-      <aside id="sidebar" aria-label="Connections"></aside>
-      <main id="stage">
-        <div id="stage-empty" class="stage-empty"></div>
-        <div id="stream-panel" class="hidden"></div>
-        <button id="sidebar-handle" class="icon-btn sidebar-handle" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="Show sidebar" aria-keyshortcuts="Control+B Meta+B" title="Show sidebar"></button>
-        <div id="scrim" class="scrim"></div>
-        <div id="debug-overlay" class="hidden"></div>
-        <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-      </main>
+      <div id="home"></div>
+      <div id="session" hidden></div>
+      <div id="debug-overlay" class="hidden"></div>
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
