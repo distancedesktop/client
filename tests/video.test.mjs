@@ -564,10 +564,10 @@ test('ticket connect: first failure is not a pairing prompt; reconnects authenti
     await tick()
     assert.equal(statuses.at(-1), 'reconnecting', 'a failed reconnect stays in backoff')
     refuse = false
-    while (timers.length) {
-      timers.shift()()
+    for (let i = 0; i < 30 && statuses.at(-1) !== 'connected'; i++) {
+      const timer = timers.shift()
+      if (timer) timer()
       await tick()
-      if (statuses.at(-1) === 'connected') break
     }
     assert.equal(statuses.at(-1), 'connected')
     assert.equal(new URL(urls.at(-1)).searchParams.get('ticket'), `ticket-${endpoints.state.tickets}`)
