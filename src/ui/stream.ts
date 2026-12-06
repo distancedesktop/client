@@ -3,7 +3,7 @@ import { Transport, wtUrl, isValidFingerprint } from '../transport'
 import { Decoder } from '../decoder'
 import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
-import { appendFingerprint, thumbnails } from '../store'
+import { appendFingerprint, DEFAULT_AUTH_PORT, thumbnails } from '../store'
 import { loadIdentity, type IdentityKeyMaterial } from '../pairing/identity'
 import { AgentAuthenticationError, AgentHttpError, FetchPairingEndpoints, authenticateAgent, defaultClientName, pairWithAgent } from '../pairing/protocol'
 import { LocalStoragePairingStore, type PairedAgent } from '../pairing/store'
@@ -23,7 +23,6 @@ const RECONNECT_CAP_MS = 15_000
 const RECONNECT_MAX_ATTEMPTS = 8
 
 const NO_FINGERPRINT = 'No certificate pin is stored for this computer yet. Pair it first.'
-const DEFAULT_AUTH_PORT = 52022
 // Set once the user has captured the pointer; the capture hint is then redundant.
 const INPUT_LEARNED = 'distance-input-learned'
 

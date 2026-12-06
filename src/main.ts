@@ -35,7 +35,8 @@ const computerDialog = new ComputerDialog({
     home.render()
     if (activeId !== config.id || !activePanel || !prev) return
     const reconnect = prev.host !== config.host || prev.port !== config.port ||
-      !!prev.trustedCert !== !!config.trustedCert || prev.fingerprints.join() !== config.fingerprints.join()
+      !!prev.trustedCert !== !!config.trustedCert || (prev.authPort ?? 52022) !== (config.authPort ?? 52022) ||
+      prev.fingerprints.join() !== config.fingerprints.join()
     // A new endpoint is a new session. Pairing remains bound to the agent's
     // device identity, so a legitimate host move does not require re-pairing.
     if (reconnect) openSession(config)

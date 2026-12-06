@@ -1,6 +1,6 @@
 import type { ConnectionConfig } from '../types'
 import { el } from '../util'
-import { loadConnections, splitHostPort, DEFAULT_PORT } from '../store'
+import { loadConnections, splitHostPort, DEFAULT_PORT, DEFAULT_AUTH_PORT } from '../store'
 import { closeDialog, uid } from './controls'
 
 export interface ComputerDialogCallbacks {
@@ -10,7 +10,7 @@ export interface ComputerDialogCallbacks {
 }
 
 // Add or edit a saved computer. Certificates and keys are established by the
-// first pairing exchange; users only provide an address here.
+// first pairing exchange; users only provide addresses here.
 export class ComputerDialog {
   private dialog: HTMLDialogElement
   private cbs: ComputerDialogCallbacks
@@ -44,15 +44,27 @@ export class ComputerDialog {
     const name = input('text', { name: 'name', id: `${id}-name`, placeholder: 'Optional', autocomplete: 'off', spellcheck: 'false' })
     const host = input('text', { name: 'host', id: `${id}-host`, class: 'mono', placeholder: 'hostname or IP', autocomplete: 'off', spellcheck: 'false', autocapitalize: 'off' })
     const port = input('text', { name: 'port', class: 'mono', inputmode: 'numeric', autocomplete: 'off', 'aria-label': 'WebTransport port', maxlength: '5' })
+    const authPort = input('text', { name: 'auth-port', id: `${id}-auth-port`, class: 'mono', inputmode: 'numeric', autocomplete: 'off', maxlength: '5' })
     const nameError = el('p', { class: 'field-error', id: `${id}-name-err`, role: 'alert' })
     const hostError = el('p', { class: 'field-error', id: `${id}-addr-err`, role: 'alert' })
+    const authError = el('p', { class: 'field-error', id: `${id}-auth-err`, role: 'alert' })
     name.setAttribute('aria-describedby', nameError.id)
     host.setAttribute('aria-describedby', hostError.id)
     port.setAttribute('aria-describedby', hostError.id)
+    authPort.setAttribute('aria-describedby', authError.id)
+
+    const pinRadio = input('radio', { name: `${id}-cert`, value: 'pin' })
+    const caRadio = input('radio', { name: `${id}-cert`, value: 'ca' })
+    const segmented = el('div', { class: 'seg wide', role: 'radiogroup', 'aria-label': 'Certificate' }, [
+      el('label', {}, [pinRadio, el('span', { text: 'Pairing pin' })]),
+      el('label', {}, [caRadio, el('span', { text: 'Trusted CA' })])
+    ])
+    ;(conn?.trustedCert ? caRadio : pinRadio).checked = true
 
     name.value = conn?.name ?? ''
     host.value = conn?.host ?? prefill?.host ?? ''
     port.value = String(conn?.port ?? prefill?.port ?? DEFAULT_PORT)
+    authPort.value = String(conn?.authPort ?? DEFAULT_AUTH_PORT)
 
     // Pasting "host:port" into the address splits it.
     const syncNamePlaceholder = () => { name.placeholder = host.value.trim() || 'Optional' }
@@ -69,6 +81,7 @@ export class ComputerDialog {
 
     host.addEventListener('input', () => setError(host, hostError, ''))
     port.addEventListener('input', () => setError(port, hostError, ''))
+    authPort.addEventListener('input', () => setError(authPort, authError, ''))
 
     const actions = el('div', { class: 'acts' })
     if (conn) {
@@ -105,6 +118,12 @@ export class ComputerDialog {
         el('div', { class: 'pair' }, [host, el('span', { text: ':', 'aria-hidden': 'true' }), port]),
         hostError
       ]),
+      el('div', { class: 'f' }, [el('label', { for: authPort.id, text: 'HTTPS pairing port' }), authPort, authError]),
+      el('fieldset', { class: 'f' }, [
+        el('legend', { text: 'Certificate' }),
+        segmented,
+        el('p', { class: 'hint', text: 'Pairing pin is for the agent’s self-signed certificate. Trusted CA is for a reverse proxy or CA-signed certificate the browser already trusts.' })
+      ]),
       el('p', { class: 'hint', text: 'On the first connect Distance asks for the six-digit code shown by distance-agent pair. No token or certificate fingerprint is needed.' }),
       actions
     )
@@ -114,10 +133,13 @@ export class ComputerDialog {
       splitHost()
       const hostValue = host.value.trim()
       const portValue = port.value.trim() === '' ? DEFAULT_PORT : Number(port.value.trim())
+      const authPortValue = authPort.value.trim() === '' ? DEFAULT_AUTH_PORT : Number(authPort.value.trim())
+      const trustedCert = caRadio.checked
 
       const errors: Array<[HTMLElement, HTMLElement, string]> = []
       if (!hostValue) errors.push([host, hostError, 'Required'])
-      else if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) errors.push([port, hostError, 'Port must be 1\u201365535'])
+      else if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) errors.push([port, hostError, 'WebTransport port must be 1–65535'])
+      if (!Number.isInteger(authPortValue) || authPortValue < 1 || authPortValue > 65535) errors.push([authPort, authError, 'HTTPS port must be 1–65535'])
       for (const [ctl, out, msg] of errors) setError(ctl, out, msg)
       if (errors.length) {
         errors[0][0].focus()
@@ -130,9 +152,9 @@ export class ComputerDialog {
         name: name.value.trim() || hostValue,
         host: hostValue,
         port: portValue,
-        fingerprints: stored?.fingerprints ?? [],
-        authPort: stored?.authPort,
-        trustedCert: stored?.trustedCert
+        fingerprints: trustedCert || stored?.trustedCert ? [] : stored?.fingerprints ?? [],
+        authPort: authPortValue === DEFAULT_AUTH_PORT ? undefined : authPortValue,
+        trustedCert
       }
       closeDialog(this.dialog, () => stored ? this.cbs.onUpdate(config) : this.cbs.onAdd(config))
     })
@@ -142,7 +164,7 @@ export class ComputerDialog {
 
 function input(type: string, attrs: Record<string, string> = {}): HTMLInputElement {
   const node = el('input', { type, ...attrs })
-  node.classList.add('in')
+  if (type !== 'radio') node.classList.add('in')
   return node
 }
 
