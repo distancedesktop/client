@@ -248,6 +248,16 @@ export class StreamPanel {
     void this.connect()
   }
 
+  // Called synchronously from the click or form submit that opened a
+  // session. Already-paired computers no longer pass through a submit handler,
+  // so their Start in fullscreen preference is applied here while the browser
+  // still treats the call as user activation.
+  startFullscreenForPairedSession(): void {
+    if (!this.prefs.startFullscreen || this.everConnected || document.fullscreenElement) return
+    if (!this.pairingStore.get(this.config.id)) return
+    this.setFullscreen(true, true)
+  }
+
   get name(): string {
     return this.config.name
   }

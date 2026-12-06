@@ -96,6 +96,7 @@ function openSession(config: ConnectionConfig): void {
   })
   // An unpaired session starts at its pairing gate; focus its code field.
   activePanel.focusGate()
+  activePanel.startFullscreenForPairedSession()
 }
 
 function closeSession(): void {
