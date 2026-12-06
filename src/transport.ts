@@ -287,10 +287,10 @@ function hexToBytes(hex: string): Uint8Array {
   return out
 }
 
-// The agent rejects upgrades without its viewer token. Browsers cannot set
-// headers on a WebTransport CONNECT, so it travels as a query parameter.
-export function wtUrl(host: string, port: number, token?: string): string {
+// The agent rejects upgrades without a single-use auth ticket. Browsers
+// cannot set headers on a WebTransport CONNECT, so it travels as a query parameter.
+export function wtUrl(host: string, port: number, ticket?: string): string {
   const h = host.replace(/^https?:\/\//, '').replace(/\/$/, '')
   const base = `https://${h}:${port}/wt`
-  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+  return ticket ? `${base}?ticket=${encodeURIComponent(ticket)}` : base
 }

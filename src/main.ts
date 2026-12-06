@@ -9,6 +9,7 @@ import { SettingsDialog } from './ui/settings-dialog'
 import { CommandOverlay, type Command } from './ui/palette'
 import { kbds, modKey } from './ui/controls'
 import { $, debugLog } from './util'
+import { LocalStoragePairingStore } from './pairing/store'
 
 const appEl = $('#app')
 const homeEl = $('#home')
@@ -34,11 +35,11 @@ const computerDialog = new ComputerDialog({
     home.render()
     if (activeId !== config.id || !activePanel || !prev) return
     const reconnect = prev.host !== config.host || prev.port !== config.port ||
-      !!prev.trustedCert !== !!config.trustedCert || prev.fingerprints.join() !== config.fingerprints.join()
-    // A new endpoint is a new session, so the token is asked for again. A draft
-    // typed into a gate that never connected comes along: fixing the address
-    // after a failed attempt should not mean pasting the token again.
-    if (reconnect) openSession(config, activePanel.gateDraft)
+      !!prev.trustedCert !== !!config.trustedCert || (prev.authPort ?? 52022) !== (config.authPort ?? 52022) ||
+      prev.fingerprints.join() !== config.fingerprints.join()
+    // A new endpoint is a new session. Pairing remains bound to the agent's
+    // device identity, so a legitimate host move does not require re-pairing.
+    if (reconnect) openSession(config)
     else {
       activePanel.rename(config.name)
       setTitle(config.name)
@@ -57,6 +58,7 @@ const home = new Home(homeEl, {
 })
 
 function removeConnection(id: string): void {
+  new LocalStoragePairingStore().delete(id)
   saveConnections(loadConnections().filter(c => c.id !== id))
   forgetHistory(id)
   thumbnails.delete(id)
@@ -65,7 +67,7 @@ function removeConnection(id: string): void {
   home.focusSearch()
 }
 
-function openSession(config: ConnectionConfig, tokenDraft = ''): void {
+function openSession(config: ConnectionConfig): void {
   destroyPanel()
   activeId = config.id
   appEl.dataset.view = 'session'
@@ -91,9 +93,10 @@ function openSession(config: ConnectionConfig, tokenDraft = ''): void {
       debugOverlay.show()
     },
     onCommands: openCommands
-  }, tokenDraft)
-  // Every session starts at its token gate; the field is the next thing to use.
+  })
+  // An unpaired session starts at its pairing gate; focus its code field.
   activePanel.focusGate()
+  activePanel.startFullscreenForPairedSession()
 }
 
 function closeSession(): void {
@@ -129,7 +132,7 @@ function openCommands(): void {
     home.focusSearch(true)
     return
   }
-  if (appEl.dataset.session !== 'token') commandOverlay.open(sessionCommands)
+  if (appEl.dataset.session !== 'pairing') commandOverlay.open(sessionCommands)
 }
 
 function sessionCommands(): Command[] {

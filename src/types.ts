@@ -6,10 +6,14 @@ export interface ConnectionConfig {
   name: string
   host: string
   port: number
-  // SHA-256 certificate fingerprints (hex). Multiple entries are kept so a
-  // rotated agent cert stays reachable; all of them are pinned at connect time.
-  // Empty when trustedCert is set.
+  // SHA-256 whole-certificate hashes (hex) passed to WebTransport. Pairing
+  // also stores the agent SPKI hash for protocol authentication, but that
+  // value is distinct and is never usable as a WebTransport certificate pin.
+  // Empty until pairing completes (or when trustedCert is set for proxies).
   fingerprints: string[]
+  // HTTPS pairing/auth port. The existing agent serves WebTransport on UDP
+  // 52020 and its HTTPS web endpoint on TCP 52022; the auth default is 52022.
+  authPort?: number
   // Agent is behind a reverse proxy or serves a publicly trusted cert
   // (agent run with --cert/--key). No fingerprint pinning, no cert manager,
   // so no fingerprint-refresh push either.

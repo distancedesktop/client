@@ -5,15 +5,16 @@ const STORAGE_KEY = 'distance-connections'
 const HISTORY_KEY = 'distance-history'
 
 export const DEFAULT_PORT = 52020
+export const DEFAULT_AUTH_PORT = 52022
 
 // How many rotated fingerprints to keep per connection. The agent rotates when
 // fewer than 7 days remain on a 14-day cert, so a handful covers any realistic
 // gap between client sessions.
 const MAX_FINGERPRINTS = 4
 
-// Viewer tokens are never persisted: StreamPanel asks for one at connect time
-// and keeps it in memory. Older clients stored it with the host, so it is
-// scrubbed from storage on load and stripped defensively on every save.
+// Viewer tokens were never persisted and pairing has removed them entirely.
+// Older clients stored one with the host, so it is scrubbed from storage on
+// load and stripped defensively on every save.
 function withoutToken(conn: ConnectionConfig): ConnectionConfig {
   const copy: Record<string, unknown> = { ...conn }
   delete copy.token

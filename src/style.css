@@ -1107,14 +1107,14 @@ button.menu-row:focus-visible {
   transition: background 0.25s;
 }
 
-/* The token gate opens over home; once the session is under way the stage takes over. */
-#session[data-state="token"]:not([data-ever-live="true"]) {
+/* The pairing gate opens over home; once the session is under way the stage takes over. */
+#session[data-state="pairing"]:not([data-ever-live="true"]) {
   background: rgba(10, 10, 11, 0.6);
   -webkit-backdrop-filter: blur(2px);
   backdrop-filter: blur(2px);
 }
 
-#app[data-view="session"]:not([data-session="token"]) #home {
+#app[data-view="session"]:not([data-session="pairing"]) #home {
   visibility: hidden;
 }
 
@@ -1163,7 +1163,7 @@ button.menu-row:focus-visible {
   opacity: 0;
 }
 
-.session:not([data-ever-live="true"]):not([data-state="token"]) .ghost {
+.session:not([data-ever-live="true"]):not([data-state="pairing"]) .ghost {
   opacity: 1;
 }
 
@@ -1174,7 +1174,7 @@ button.menu-row:focus-visible {
 
 #session[data-state="failed"] .stage canvas,
 #session[data-state="failed"] .ghost,
-#session[data-state="token"] .stage canvas {
+#session[data-state="pairing"] .stage canvas {
   filter: blur(18px) brightness(0.3) grayscale(1);
 }
 
@@ -1480,7 +1480,7 @@ textarea.in {
   transition: opacity 0.1s, transform 0.16s var(--ease-in);
 }
 
-.session[data-state="token"] .tb {
+.session[data-state="pairing"] .tb {
   display: none;
 }
 
