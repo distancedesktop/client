@@ -1,27 +1,48 @@
-import type { ConnectionConfig, DisplayInfo, ControlMessage } from '../types'
+import type { ConnectionConfig, DisplayInfo, ControlMessage, InputMessage } from '../types'
 import { Transport, wtUrl, isValidFingerprint } from '../transport'
 import { Decoder } from '../decoder'
 import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
+import { appendFingerprint, thumbnails } from '../store'
+import { bitrateBps, loadSettings, type Settings, type StatsMode } from '../settings'
 import { StatsOverlay } from './stats'
-import { appendFingerprint } from './sidebar'
-
-// Frame rate requested from the agent. Also used as the decoder's timestamp
-// base, so the two must agree or presentation timestamps drift from real time.
-const REQUESTED_FPS = 60
+import { ConnectionHealth, poorMetric } from './health'
+import { icon, iconButton } from './icons'
+import { button, kbds, thumb } from './controls'
+import { DisplayPicker, displayNumber, displaySize } from './displays'
+import { SessionMenu } from './session-menu'
+import { SHORTCUTS, chord } from './shortcuts'
+import { pill, type Command } from './palette'
 
 // Reconnect backoff: exponential with full jitter, capped.
 const RECONNECT_BASE_MS = 500
 const RECONNECT_CAP_MS = 15_000
 const RECONNECT_MAX_ATTEMPTS = 8
 
+const NO_FINGERPRINT = 'No fingerprint configured, and this connection is not marked as using a trusted certificate'
+// Set once the user has captured the pointer; the capture hint is then redundant.
+const INPUT_LEARNED = 'distance-input-learned'
+
+// How long the toolbar stays after the pointer leaves it.
+const TOOLBAR_IDLE_MS = 2500
+
+type ViewState = 'token' | 'connecting' | 'reconnecting' | 'streaming' | 'halted' | 'failed'
+// Why the token gate is up: a fresh session, a first connect that failed, or
+// reconnects that ran out.
+type Gate = 'enter' | 'failed' | 'lost'
+
 export interface StreamPanelCallbacks {
   onStatusChange: (status: string) => void
   onError: (message: string) => void
   onBack: () => void
   // Fired when the stored connection changed (e.g. a rotated fingerprint was
-  // cached) so the sidebar can pick the new value up.
+  // cached) so the home view can pick the new value up.
   onConfigChange: () => void
+  // Whether a connect worked, for the "last connected" line on home.
+  onOutcome?: (ok: boolean) => void
+  onEdit?: () => void
+  onShowLog?: () => void
+  onCommands?: () => void
 }
 
 export class StreamPanel {
@@ -32,141 +53,797 @@ export class StreamPanel {
   private stats: StatsOverlay
   private input: InputController
   private canvas: HTMLCanvasElement
+  private health = new ConnectionHealth()
+  private menu: SessionMenu
+  private picker: DisplayPicker
 
-  private displays: DisplayInfo[] = []
-  private selectedDisplayId = 0
+  private stage: HTMLElement
+  private ghost: HTMLImageElement
+  private center: HTMLElement
+  private toolbar: HTMLElement
+  private nameEl: HTMLElement
+  private displaysBtn: HTMLButtonElement
+  private fsBtn: HTMLButtonElement
+  private moreBtn: HTMLButtonElement
+  private pullTab: HTMLButtonElement
+  private warn: HTMLElement
+  private hint: HTMLElement
+  private announce: HTMLElement
+  private tokenInput: HTMLInputElement | null = null
+  private countdown: HTMLElement | null = null
+  private panelTitle: HTMLElement | null = null
+  private retryBtn: HTMLButtonElement | null = null
+  private panelKey = ''
+
+  // This session's copy of the client defaults; changing it never touches them.
+  prefs: Settings
+  displays: DisplayInfo[] = []
+  selectedDisplayId = 0
+  inputUnsupported = false
+  private displaysKnown = false
   private streaming = false
-  private inputEnabled = true
+  // A `start` has been sent and its `started` has not arrived.
+  private starting = false
+  // A display switch or settings change is restarting a stream that was live.
+  private switching = false
+  // `stop`s sent by a restart, whose `stopped` replies are expected.
+  private pendingStops = 0
+  // Connected but not streaming, and not about to: no displays, the agent
+  // stopped the stream, or it refused to start one.
+  private halt: { title: string, detail: string, resume: boolean } | null = null
+  private inputOn = false
+  private status = 'connecting'
+  private lastError = ''
+  private everConnected = false
+  private live = false
+  private everLive = false
+  private liveSince = 0
+  private mediaPtsBase = 0
+  private mediaAtBase = 0
+  private mediaLagMs = 0
+  private keysLocked = false
+
+  // The viewer token lives only in memory, never in storage or the log.
+  // `tokenDraft` is the gate's field and survives failed attempts;
+  // `sessionToken` is what connects use once the gate has been submitted.
+  private tokenDraft = ''
+  private sessionToken = ''
+  private tokenShown = false
+  private gate: Gate = 'enter'
+  // Set once the session token has completed a connect. Only then may a drop
+  // retry with it; before that a failure goes back to the gate.
+  private authenticated = false
 
   private attempt = 0
   private reconnectTimer: number | undefined
+  private reconnectAt = 0
   private connecting = false
   private destroyed = false
+  private toolbarTimer: number | undefined
+  private countdownTimer: number | undefined
 
   private cbs: StreamPanelCallbacks
+  private onFullscreen = () => this.syncFullscreen()
+  private onPointerLock = () => {
+    if (document.pointerLockElement === this.canvas) {
+      localStorage.setItem(INPUT_LEARNED, '1')
+      this.hint.classList.remove('show')
+      this.menu.close(false)
+      this.picker.pop.close(false)
+      this.hideToolbar(true)
+    }
+    // After InputController's own lock request, which would otherwise replace this one.
+    window.setTimeout(() => this.applyKeyboardLock(), 0)
+  }
+  private onResize = () => this.applyScaling()
+  private onMove = (e: PointerEvent) => this.onPointerMove(e)
 
-  constructor(root: HTMLElement, config: ConnectionConfig, cbs: StreamPanelCallbacks) {
+  constructor(root: HTMLElement, config: ConnectionConfig, cbs: StreamPanelCallbacks, tokenDraft = '') {
     this.root = root
     this.config = config
     this.cbs = cbs
+    this.tokenDraft = tokenDraft
+    this.prefs = loadSettings()
 
     this.transport = new Transport()
     this.canvas = el('canvas') as HTMLCanvasElement
     this.decoder = new Decoder(this.canvas)
     this.stats = new StatsOverlay()
-    this.input = new InputController((msg) => {
-      if (this.inputEnabled) this.transport.send(msg)
-    })
+    this.stats.setMode(this.prefs.stats)
+    this.input = new InputController((msg) => this.forwardInput(msg))
 
     this.transport.onMessage((msg: ControlMessage) => this.handleMessage(msg))
-    this.transport.setVideoHandler((frame) => this.decoder.feedFrame(frame))
+    this.transport.setVideoHandler((frame) => {
+      this.observeMedia(frame.timestampMs)
+      this.decoder.feedFrame(frame)
+    })
     this.transport.onStats((s) => {
-      this.stats.update({ bitrate: s.bitrate, rtt: s.rtt, online: this.transport.connected })
+      this.stats.update({ bitrate: s.bitrate, rtt: s.rtt, rxBytes: s.rxBytes })
+      this.checkHealth()
     })
     this.decoder.onFps = (fps) => this.updateFps(fps)
-    this.decoder.onFirstFrame = () => this.stats.show()
+    this.decoder.onFirstFrame = () => this.onFirstFrame()
 
+    this.menu = new SessionMenu(this)
+    this.picker = new DisplayPicker(this)
+
+    const thumbSrc = thumbnails.get(config.id)
+    this.ghost = el('img', { class: 'ghost', alt: '' })
+    if (thumbSrc) this.ghost.src = thumbSrc
+    else this.ghost.hidden = true
+    this.stage = el('div', { class: 'stage' }, [this.ghost, this.canvas])
+
+    this.nameEl = el('span', { class: 'tb-name', text: config.name })
+    this.displaysBtn = iconButton('monitor', 'Displays', 'tb-stream')
+    this.displaysBtn.setAttribute('aria-haspopup', 'dialog')
+    this.displaysBtn.setAttribute('aria-expanded', 'false')
+    this.displaysBtn.addEventListener('click', () => {
+      if (this.picker.isOpen) this.picker.pop.close()
+      else {
+        this.menu.close(false)
+        this.picker.open(this.displaysBtn)
+      }
+    })
+    this.fsBtn = iconButton('expand', 'Fullscreen', 'tb-stream')
+    this.fsBtn.setAttribute('aria-pressed', 'false')
+    this.fsBtn.addEventListener('click', () => this.toggleFullscreen())
+    this.moreBtn = iconButton('more', 'Session menu', 'tb-stream')
+    this.moreBtn.setAttribute('aria-haspopup', 'dialog')
+    this.moreBtn.setAttribute('aria-expanded', 'false')
+    this.moreBtn.addEventListener('click', () => {
+      if (this.menu.isOpen) this.menu.close()
+      else this.openMenu()
+    })
+    const close = iconButton('close', 'Disconnect')
+    close.addEventListener('click', () => this.cbs.onBack())
+    const items = [this.nameEl, this.displaysBtn, divider(), this.fsBtn, divider(), this.moreBtn, close]
+    items.forEach((n, i) => n.style.setProperty('--i', String(items.length - 1 - i)))
+    this.toolbar = el('div', { class: 'tb', role: 'toolbar', 'aria-label': `${config.name} session` }, items)
+    this.toolbar.addEventListener('focusout', () => this.armToolbarHide())
+    this.toolbar.addEventListener('pointerleave', () => this.armToolbarHide())
+
+    // The hidden toolbar's handle. Hovering it brings the toolbar back;
+    // activating it also moves focus there.
+    this.pullTab = el('button', { type: 'button', class: 'pull-tab', 'aria-label': 'Show toolbar', title: 'Show toolbar' }, [el('i')])
+    this.pullTab.inert = true
+    this.pullTab.addEventListener('pointerenter', () => this.showToolbar())
+    this.pullTab.addEventListener('click', () => {
+      this.showToolbar()
+      this.displaysBtn.focus()
+    })
+
+    this.warn = el('div', { class: 'warn', role: 'status' })
+    this.hint = el('div', { class: 'input-hint', 'aria-hidden': 'true' }, ['Click to control', ...kbds('Esc'), 'to release'])
+    this.center = el('div', { class: 'center' })
+    this.announce = el('div', { class: 'sr-only', 'aria-live': 'polite' })
+
+    this.root.className = 'session'
+    this.root.replaceChildren(
+      this.stage,
+      el('div', { class: 'progress top', 'aria-hidden': 'true' }),
+      this.stats.el,
+      this.warn,
+      this.hint,
+      this.center,
+      this.pullTab,
+      this.toolbar,
+      this.menu.pop.el,
+      this.picker.pop.el,
+      this.announce
+    )
+    this.root.addEventListener('pointermove', this.onMove, { passive: true })
+    document.addEventListener('fullscreenchange', this.onFullscreen)
+    document.addEventListener('pointerlockchange', this.onPointerLock)
+    window.addEventListener('resize', this.onResize)
+
+    this.applyScaling()
     this.render()
     void this.connect()
   }
 
-  private render(): void {
-    this.root.innerHTML = ''
-
-    const header = el('div', { class: 'stream-header' })
-    const backBtn = el('button', { class: 'back-btn', text: '\u2190 Back' }) as HTMLButtonElement
-    backBtn.addEventListener('click', () => this.cbs.onBack())
-    header.append(
-      backBtn,
-      el('h1', { text: this.config.name }),
-      el('span', { class: 'header-host', text: `${this.config.host}:${this.config.port}` })
-    )
-    this.root.append(header)
-
-    const toolbar = el('div', { class: 'display-selector' })
-    toolbar.id = 'stream-toolbar'
-    this.root.append(toolbar)
-
-    const container = el('div', { class: 'canvas-container' })
-    container.append(this.canvas, this.stats.el)
-    this.root.append(container)
+  get name(): string {
+    return this.config.name
   }
 
-  private updateToolbar(): void {
-    const toolbar = this.root.querySelector('#stream-toolbar')
-    if (!toolbar) return
-    toolbar.innerHTML = ''
+  get statsMode(): StatsMode {
+    return this.stats.current
+  }
 
-    if (this.streaming) {
-      const info = el('span', { class: 'stream-status', text: `Streaming (${this.decoder.currentFps} fps)` })
-      const stopBtn = el('button', { class: 'stop-btn', text: 'Stop' }) as HTMLButtonElement
-      stopBtn.addEventListener('click', () => this.stopStream())
-      toolbar.append(info, this.inputToggle(), stopBtn)
-      return
+  get isFullscreen(): boolean {
+    return document.fullscreenElement !== null
+  }
+
+  get canSendKeys(): boolean {
+    return this.streaming && !this.inputUnsupported && this.prefs.keyboard
+  }
+
+  rename(name: string): void {
+    this.config.name = name
+    this.nameEl.textContent = name
+    this.panelKey = ''
+    this.render()
+  }
+
+  // The gate's draft, for carrying into a session that replaces this one
+  // before it ever connected (an address fix after a failed attempt).
+  get gateDraft(): string {
+    // A token that has already worked belongs to the old endpoint and must not
+    // be prefilled (and potentially submitted) against a different one.
+    return this.status === 'token' && !this.everConnected ? this.tokenDraft : ''
+  }
+
+  // Caret at the end of the draft, ready for a correction. False when no
+  // gate is on screen.
+  focusGate(): boolean {
+    const input = this.tokenInput
+    if (!input?.isConnected) return false
+    input.focus()
+    input.setSelectionRange(input.value.length, input.value.length)
+    return true
+  }
+
+  private setStatus(status: string): void {
+    this.status = status
+    this.cbs.onStatusChange(status)
+    this.render()
+  }
+
+  private viewState(): ViewState {
+    if (this.status === 'token') return 'token'
+    if (this.status === 'disconnected') return 'failed'
+    if (this.status === 'reconnecting') return 'reconnecting'
+    if (this.status === 'connecting') return 'connecting'
+    if (this.live || (this.switching && this.everLive)) return 'streaming'
+    return this.halt ? 'halted' : 'connecting'
+  }
+
+  // Syncs the stage, toolbar and centred panel to the session state. Frame
+  // and stats ticks never come through here, so nothing is rebuilt under the
+  // pointer while a stream runs.
+  private render(): void {
+    const state = this.viewState()
+    const prev = this.root.dataset.state
+    this.root.dataset.state = state
+    this.root.dataset.gate = state === 'token' ? this.gate : ''
+    this.root.dataset.everLive = String(this.everLive)
+    this.root.toggleAttribute('data-switching', this.switching && state === 'streaming')
+    if (state !== 'streaming') {
+      this.menu.close(false)
+      this.picker.pop.close(false)
+      this.warn.dataset.show = 'false'
+      this.showToolbar(false)
+    } else if (prev !== 'streaming') {
+      this.showToolbar()
     }
+    this.picker.refresh()
+    this.menu.refresh()
+    this.renderPanel()
+    // Updated in place, so a reconnect attempt or the step from connecting to
+    // starting does not replay the panel's entrance.
+    if (state === 'connecting' && this.panelTitle) this.panelTitle.textContent = this.connectingTitle()
+    if (this.retryBtn) this.retryBtn.disabled = this.connecting
+    window.clearInterval(this.countdownTimer)
+    if (state === 'reconnecting') this.countdownTimer = window.setInterval(() => this.tickCountdown(), 250)
+  }
 
-    if (this.displays.length > 0) {
-      const label = el('label', { text: 'Select display to stream:' })
-      const select = el('select') as HTMLSelectElement
-      for (const d of this.displays) {
-        const opt = el('option', {
-          value: String(d.id),
-          text: `Display ${d.id} \u2014 ${d.width}x${d.height}${d.refresh_rate ? ` @ ${Math.round(d.refresh_rate)}Hz` : ''}`
-        }) as HTMLOptionElement
-        if (d.id === this.selectedDisplayId) opt.selected = true
-        select.append(opt)
+  // The centred panel for every state but streaming. Rebuilt only when what
+  // it shows changes, so a token being typed is never replaced underfoot.
+  private renderPanel(): void {
+    const state = this.viewState()
+    const key = [state, this.gate, this.lastError, this.halt?.title, this.displays.length].join('|')
+    if (key === this.panelKey) return
+    this.panelKey = key
+    const hadFocus = this.center.contains(document.activeElement)
+    const idle = !document.activeElement || document.activeElement === document.body
+    this.tokenInput = null
+    this.countdown = null
+    this.panelTitle = null
+    this.retryBtn = null
+    let panel: HTMLElement | null = null
+    let title = ''
+    switch (state) {
+      case 'token':
+        panel = this.gatePanel()
+        title = this.gateTitle()
+        break
+      case 'connecting':
+        title = this.connectingTitle()
+        panel = this.panel(title, `${this.config.name} \u00b7 ${this.config.host}`, [progress()], [
+          el('span', { class: 'sp' }),
+          button('Cancel', () => this.cbs.onBack(), 'btn ghost')
+        ], 'compact')
+        break
+      case 'reconnecting': {
+        title = 'Connection lost'
+        const retry = button('Retry now', () => this.retry(), 'btn primary', 'retry')
+        retry.disabled = this.connecting
+        this.retryBtn = retry
+        panel = this.panel(title, '', [progress(), ...this.errorBox()], [
+          retry,
+          ...this.editButton(),
+          ...this.logButton(),
+          el('span', { class: 'sp' }),
+          button('Cancel', () => this.cbs.onBack(), 'btn ghost')
+        ], '', true)
+        this.countdown = panel.querySelector('.sub')
+        this.tickCountdown()
+        break
       }
-      select.addEventListener('change', () => {
-        this.selectedDisplayId = Number(select.value)
-      })
-      const startBtn = el('button', { class: 'start-btn', text: 'Start Stream' }) as HTMLButtonElement
-      startBtn.addEventListener('click', () => this.startStream())
-      toolbar.append(label, select, startBtn)
+      case 'failed': {
+        title = this.everConnected ? 'Connection lost' : 'Couldn\u2019t connect'
+        const fix = this.lastError === NO_FINGERPRINT && this.cbs.onEdit
+          ? [button('Add fingerprint', () => this.cbs.onEdit?.(), 'btn primary')]
+          : [button('Reconnect', () => this.retry(), 'btn primary', 'retry'), ...this.editButton()]
+        panel = this.panel(title, `${this.config.name} \u00b7 ${this.config.host}:${this.config.port}`, this.errorBox(), [
+          ...fix,
+          ...this.logButton(),
+          el('span', { class: 'sp' }),
+          button('Close', () => this.cbs.onBack(), 'btn ghost')
+        ], '', true)
+        break
+      }
+      case 'halted': {
+        const halt = this.halt!
+        title = halt.title
+        const acts: HTMLElement[] = []
+        if (halt.resume && this.displays.length) acts.push(button('Resume', () => this.resume(), 'btn primary', 'play'))
+        acts.push(el('span', { class: 'sp' }), button('Disconnect', () => this.cbs.onBack(), 'btn ghost'))
+        panel = this.panel(title, this.config.name, [el('p', { class: 'hint', text: halt.detail })], acts)
+        break
+      }
     }
+    this.center.replaceChildren(...(panel ? [panel] : []))
+    if (title) this.announce.textContent = title
+    // The control that was used is usually gone; land on the next action. The
+    // token field also takes focus when nothing else holds it.
+    if (this.tokenInput && (hadFocus || idle)) this.focusGate()
+    else if (panel && hadFocus) panel.querySelector<HTMLElement>('.btn.primary:not(:disabled), .btn:not(:disabled)')?.focus()
+  }
+
+  private panel(title: string, sub: string, body: HTMLElement[], actions: HTMLElement[], cls = '', withThumb = false): HTMLElement {
+    const id = `panel-${this.config.id}`
+    this.panelTitle = el('h2', { id, text: title })
+    const heading = el('div', {}, [this.panelTitle, el('p', { class: 'sub mono', text: sub })])
+    const head = withThumb
+      ? el('div', { class: 'who' }, [thumb(thumbnails.get(this.config.id), true), heading])
+      : heading
+    return el('section', { class: `panel ${cls}`.trim(), 'aria-labelledby': id }, [head, ...body, el('div', { class: 'acts' }, actions)])
+  }
+
+  private errorBox(): HTMLElement[] {
+    return this.lastError ? [el('p', { class: 'err mono', text: this.lastError })] : []
+  }
+
+  private logButton(): HTMLElement[] {
+    return this.cbs.onShowLog ? [button('Log', () => this.cbs.onShowLog?.(), 'btn ghost', 'log')] : []
+  }
+
+  private editButton(): HTMLElement[] {
+    return this.cbs.onEdit ? [button('Edit', () => this.cbs.onEdit?.())] : []
+  }
+
+  private tickCountdown(): void {
+    if (!this.countdown) return
+    const left = Math.max(0, Math.ceil((this.reconnectAt - Date.now()) / 1000))
+    const attempt = `attempt ${this.attempt} of ${RECONNECT_MAX_ATTEMPTS}`
+    this.countdown.textContent = this.connecting || !left ? `Reconnecting \u00b7 ${attempt}` : `Reconnecting in ${left} s \u00b7 ${attempt}`
+  }
+
+  private connectingTitle(): string {
+    return this.status === 'connecting' ? 'Connecting' : 'Starting stream'
+  }
+
+  private gateTitle(): string {
+    return this.gate === 'enter' ? this.config.name : this.gate === 'lost' ? 'Connection lost' : 'Couldn\u2019t connect'
+  }
+
+  private gateHelp(): string {
+    if (this.gate === 'lost') return `Gave up after ${this.attempt} attempts. Check the viewer token and the agent.`
+    // Browsers report a refused token exactly like any other failed handshake.
+    return `Check the viewer token, host, port and ${this.config.trustedCert ? 'certificate' : 'certificate fingerprint'}.`
+  }
+
+  // Connect-time token gate. Submitting only stores the token in memory for
+  // this session; it is never saved with the host.
+  private gatePanel(): HTMLElement {
+    const { name, host, port } = this.config
+    const id = `token-${this.config.id}`
+    const input = el('input', {
+      type: this.tokenShown ? 'text' : 'password',
+      id,
+      class: 'in mono',
+      'aria-describedby': `${id}-err ${id}-hint`,
+      autocomplete: 'off',
+      autocapitalize: 'off',
+      spellcheck: 'false'
+    })
+    input.value = this.tokenDraft
+    const error = el('p', { class: 'field-error', id: `${id}-err`, role: 'alert' })
+    input.addEventListener('input', () => {
+      this.tokenDraft = input.value
+      error.textContent = ''
+      input.removeAttribute('aria-invalid')
+    })
+
+    const reveal = iconButton(this.tokenShown ? 'eyeOff' : 'eye', this.tokenShown ? 'Hide token' : 'Show token', 'reveal')
+    reveal.addEventListener('click', () => {
+      this.tokenShown = !this.tokenShown
+      input.type = this.tokenShown ? 'text' : 'password'
+      reveal.replaceChildren(icon(this.tokenShown ? 'eyeOff' : 'eye'))
+      reveal.setAttribute('aria-label', this.tokenShown ? 'Hide token' : 'Show token')
+      reveal.title = reveal.getAttribute('aria-label') ?? ''
+    })
+
+    const titleId = `${id}-title`
+    const nodes: HTMLElement[] = [el('div', { class: 'who' }, [
+      thumb(thumbnails.get(this.config.id), this.gate !== 'enter'),
+      el('div', {}, [
+        el('h2', { id: titleId, text: this.gateTitle() }),
+        el('p', { class: 'sub mono', text: this.gate === 'enter' ? `${host}:${port}` : `${name} \u00b7 ${host}:${port}` })
+      ])
+    ])]
+    if (this.gate !== 'enter') {
+      nodes.push(...this.errorBox(), el('p', { class: 'hint', text: this.gateHelp() }))
+    }
+    nodes.push(
+      el('div', { class: 'f' }, [el('label', { for: id, text: 'Viewer token' }), el('div', { class: 'with-action' }, [input, reveal]), error]),
+      el('p', { class: 'hint', id: `${id}-hint` }, ['From ', el('code', { text: 'distance-agent --print-token' }), ' on that computer. Not saved.'])
+    )
+    const acts = el('div', { class: 'acts' })
+    if (this.gate !== 'enter') acts.append(...this.logButton(), ...this.editButton())
+    acts.append(
+      el('span', { class: 'sp' }),
+      button(this.gate === 'enter' ? 'Cancel' : 'Close', () => this.cbs.onBack(), 'btn ghost'),
+      el('button', { type: 'submit', class: 'btn primary' }, [this.gate === 'lost' ? 'Reconnect' : 'Connect', ...kbds('\u21b5')])
+    )
+    nodes.push(acts)
+
+    const form = el('form', { class: 'panel', novalidate: '', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId }, nodes)
+    form.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      this.cbs.onBack()
+    })
+    form.addEventListener('submit', (e) => {
+      e.preventDefault()
+      if (!input.value.trim()) {
+        error.textContent = 'Enter the viewer token'
+        input.setAttribute('aria-invalid', 'true')
+        input.focus()
+        return
+      }
+      // Still inside the submit gesture, which fullscreen requires.
+      if (this.prefs.startFullscreen && !this.everConnected && !document.fullscreenElement) this.setFullscreen(true, true)
+      this.submitToken(input.value)
+    })
+    this.tokenInput = input
+    return form
+  }
+
+  private submitToken(draft: string): void {
+    if (this.destroyed || this.connecting) return
+    this.tokenDraft = draft
+    this.sessionToken = draft.trim()
+    this.lastError = ''
+    this.attempt = 0
+    void this.connect()
+  }
+
+  // Back to the gate with the draft intact, so a typo is fixed, not retyped.
+  private askToken(gate: Gate): void {
+    this.gate = gate
+    this.authenticated = false
+    this.sessionToken = ''
+    this.setStatus('token')
+  }
+
+  private onFirstFrame(): void {
+    this.live = true
+    this.everLive = true
+    this.switching = false
+    this.liveSince = performance.now()
+    this.health.reset()
+    this.render()
+    if (this.inputOn) this.showHint()
+  }
+
+  private showHint(): void {
+    if (localStorage.getItem(INPUT_LEARNED)) return
+    this.hint.classList.remove('show')
+    void this.hint.offsetWidth
+    this.hint.classList.add('show')
   }
 
   private updateFps(fps: number): void {
     this.stats.update({ fps })
-    if (!this.streaming) return
-    const status = this.root.querySelector('.stream-status')
-    if (status) status.textContent = `Streaming (${fps} fps)`
   }
 
-  private inputToggle(): HTMLElement {
-    const wrap = el('label', { class: 'input-toggle' })
-    const box = el('input', { type: 'checkbox' }) as HTMLInputElement
-    box.checked = this.inputEnabled
-    box.addEventListener('change', () => this.setInputEnabled(box.checked))
-    wrap.title = 'Control the remote desktop (stream owner only)'
-    wrap.append(box, el('span', { text: 'Send input' }))
-    return wrap
-  }
-
-  private setInputEnabled(on: boolean): void {
-    this.inputEnabled = on
-    if (on) {
-      this.input.attach(this.canvas)
-      toast('Remote input enabled \u2014 click the canvas to capture pointer', 'info')
-    } else {
-      this.input.detach()
+  // Runs on the transport's one-second stats tick.
+  private checkHealth(): void {
+    const now = performance.now()
+    const settled = this.live && !this.switching && !document.hidden && now - this.liveSince > 3000
+    if (!settled) {
+      this.health.reset()
+      this.warn.dataset.show = 'false'
+      return
     }
-    this.updateToolbar()
+    const sample = { lagMs: this.mediaLagMs }
+    const poor = this.health.sample(sample)
+    const [value, unit] = poorMetric(sample)
+    // Rewritten only on a change, so the status region is not re-announced every second.
+    if (poor && this.warn.textContent !== `Poor connection${value} ${unit}`) {
+      this.warn.replaceChildren(
+        el('span', { class: 'bars', 'aria-hidden': 'true' }, [el('i'), el('i'), el('i')]),
+        el('span', { class: 'lbl', text: 'Poor connection' }),
+        el('span', { class: 'mono' }, [value, el('u', { text: ` ${unit}` })])
+      )
+    }
+    this.warn.dataset.show = String(poor)
+  }
+
+  // Agent record timestamps count milliseconds since the stream started and
+  // are written as frames are published. Their progress should match local
+  // arrival time even when the source only sends frames on screen changes;
+  // positive drift is extra transport/queuing lag after the first frame.
+  private observeMedia(timestampMs: number): void {
+    const now = performance.now()
+    if (!this.mediaAtBase) {
+      this.mediaPtsBase = timestampMs
+      this.mediaAtBase = now
+      this.mediaLagMs = 0
+      return
+    }
+    const drift = (now - this.mediaAtBase) - (timestampMs - this.mediaPtsBase)
+    this.mediaLagMs = Math.max(0, drift)
+  }
+
+  private forwardInput(msg: InputMessage): void {
+    if (msg.kind === 'key' ? this.prefs.keyboard : this.prefs.mouse) this.transport.send(msg)
+  }
+
+  // Input is captured while a stream runs and either kind is on; the two
+  // toggles then decide which events go out.
+  private syncInput(): void {
+    const want = this.streaming && !this.inputUnsupported && (this.prefs.keyboard || this.prefs.mouse)
+    if (want && !this.inputOn) this.input.attach(this.canvas)
+    else if (!want && this.inputOn) this.input.detach()
+    this.inputOn = want
+  }
+
+  setInput(kind: 'keyboard' | 'mouse', on: boolean): void {
+    // Detach first: its releases go out while this kind is still enabled, so
+    // nothing stays held down on the host.
+    if (!on && this.inputOn) {
+      this.input.detach()
+      this.inputOn = false
+    }
+    this.prefs = { ...this.prefs, [kind]: on }
+    this.syncInput()
+    if (on && this.live) this.showHint()
+    this.menu.refresh()
+  }
+
+  setStats(mode: StatsMode): void {
+    this.stats.setMode(mode)
+    this.menu.refresh()
+  }
+
+  cycleStats(): void {
+    const order: StatsMode[] = ['off', 'basic', 'detailed']
+    this.setStats(order[(order.indexOf(this.stats.current) + 1) % order.length])
+  }
+
+  setPref<K extends keyof Settings>(key: K, value: Settings[K]): void {
+    this.applyPrefs({ ...this.prefs, [key]: value })
+  }
+
+  // Back to the client defaults for what the settings panel shows.
+  resetPrefs(): void {
+    const d = loadSettings()
+    this.applyPrefs({ ...this.prefs, bitrate: d.bitrate, fps: d.fps, scaling: d.scaling, browserKeys: d.browserKeys })
+  }
+
+  // Frame rate and bitrate are only sent with `start`, so a running stream
+  // is restarted to take a new value.
+  private applyPrefs(next: Settings): void {
+    const restart = next.fps !== this.prefs.fps || next.bitrate !== this.prefs.bitrate
+    this.prefs = next
+    this.applyScaling()
+    this.applyKeyboardLock()
+    if (restart && (this.streaming || this.starting)) this.restartStream()
+  }
+
+  private applyScaling(): void {
+    this.stage.dataset.scaling = this.prefs.scaling
+    // Canvas pixels onto device pixels.
+    this.canvas.style.setProperty('zoom', this.prefs.scaling === '1:1' ? String(1 / window.devicePixelRatio) : '')
+  }
+
+  // "Send to host" asks for every key while fullscreen and captured, so
+  // browser shortcuts reach the remote desktop.
+  private applyKeyboardLock(): void {
+    const want = this.prefs?.browserKeys === 'host' && !!document.fullscreenElement && document.pointerLockElement === this.canvas
+    const kb = keyboardApi()
+    if (want && kb?.lock) {
+      this.keysLocked = true
+      kb.lock().catch(() => { this.keysLocked = false })
+    } else if (!want && this.keysLocked) {
+      this.keysLocked = false
+      kb?.unlock?.()
+    }
+  }
+
+  sendChord(codes: string[]): boolean {
+    if (!this.canSendKeys) return false
+    try {
+      for (const msg of chord(codes)) this.transport.send(msg)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  switchDisplay(id: number): void {
+    this.picker.pop.close()
+    if (id === this.selectedDisplayId && (this.streaming || this.starting)) return
+    this.selectedDisplayId = id
+    this.restartStream()
+  }
+
+  // `stop` and the new `start` go out back to back: the control stream is
+  // ordered, so the agent sees them in sequence.
+  private restartStream(): void {
+    if (!this.transport.connected) return
+    this.switching = this.everLive
+    if (this.streaming || this.starting) {
+      this.pendingStops++
+      this.transport.stop()
+      this.streaming = false
+      this.syncInput()
+    }
+    this.startStream()
+    this.render()
+  }
+
+  private resume(): void {
+    this.halt = null
+    this.maybeStart()
+    this.render()
+  }
+
+  openMenu(view: 'main' | 'settings' = 'main'): void {
+    this.picker.pop.close(false)
+    this.showToolbar(false)
+    this.menu.open(this.moreBtn, view, () => this.armToolbarHide())
+  }
+
+  openCommands(): void {
+    this.cbs.onCommands?.()
+  }
+
+  edit(): void {
+    this.cbs.onEdit?.()
+  }
+
+  showLog(): void {
+    this.cbs.onShowLog?.()
+  }
+
+  disconnect(): void {
+    this.cbs.onBack()
+  }
+
+  toggleFullscreen(): void {
+    this.setFullscreen(!document.fullscreenElement)
+  }
+
+  private setFullscreen(on: boolean, quiet = false): void {
+    if (!on) {
+      if (document.fullscreenElement) void document.exitFullscreen()
+      return
+    }
+    const fail = () => {
+      if (!quiet) toast('Fullscreen is not available here', 'err')
+      this.syncFullscreen()
+    }
+    if (!document.documentElement.requestFullscreen) {
+      fail()
+      return
+    }
+    document.documentElement.requestFullscreen().catch(fail)
+  }
+
+  private syncFullscreen(): void {
+    const on = document.fullscreenElement !== null
+    this.fsBtn.setAttribute('aria-pressed', String(on))
+    this.fsBtn.setAttribute('aria-label', on ? 'Exit fullscreen' : 'Fullscreen')
+    this.fsBtn.title = on ? 'Exit fullscreen' : 'Fullscreen'
+    this.fsBtn.replaceChildren(icon(on ? 'contract' : 'expand'))
+    this.menu.refresh()
+    this.applyKeyboardLock()
+  }
+
+  private showToolbar(autoHide = true): void {
+    this.root.dataset.toolbar = 'shown'
+    this.toolbar.inert = false
+    this.pullTab.inert = true
+    window.clearTimeout(this.toolbarTimer)
+    if (autoHide) this.armToolbarHide()
+  }
+
+  private armToolbarHide(): void {
+    window.clearTimeout(this.toolbarTimer)
+    this.toolbarTimer = window.setTimeout(() => this.hideToolbar(), TOOLBAR_IDLE_MS)
+  }
+
+  private hideToolbar(force = false): void {
+    if (this.viewState() !== 'streaming') return
+    const busy = this.menu.isOpen || this.picker.isOpen || this.toolbar.matches(':hover') || this.toolbar.contains(document.activeElement)
+    if (busy && !force) {
+      this.armToolbarHide()
+      return
+    }
+    window.clearTimeout(this.toolbarTimer)
+    if (this.toolbar.contains(document.activeElement)) (document.activeElement as HTMLElement).blur()
+    this.root.dataset.toolbar = 'hidden'
+    this.toolbar.inert = true
+    this.pullTab.inert = false
+  }
+
+  // The toolbar comes back when the pointer heads for its corner.
+  private onPointerMove(e: PointerEvent): void {
+    if (document.pointerLockElement || this.root.dataset.toolbar === 'shown' || this.viewState() !== 'streaming') return
+    if (e.clientY < 64 && e.clientX > window.innerWidth - this.toolbar.offsetWidth - 48) this.showToolbar()
+  }
+
+  // Commands for the palette while this session is open.
+  commands(): Command[] {
+    const group = `${this.config.name} \u00b7 ${this.streaming ? 'streaming' : this.viewState()}`
+    const out: Command[] = []
+    if (this.streaming) {
+      const onOff = (on: boolean) => [pill(on ? 'on' : 'off', on)]
+      if (!this.inputUnsupported) {
+        out.push(
+          { group, label: 'Keyboard input', icon: 'keyboard', keep: true, right: onOff(this.prefs.keyboard), run: () => this.setInput('keyboard', !this.prefs.keyboard) },
+          { group, label: 'Mouse input', icon: 'mouse', keep: true, right: onOff(this.prefs.mouse), run: () => this.setInput('mouse', !this.prefs.mouse) }
+        )
+      }
+      const fs = this.isFullscreen
+      out.push(
+        { group, label: 'Stats overlay', icon: 'stats', keep: true, right: [pill(this.statsMode, this.statsMode !== 'off', this.statsMode !== 'off')], run: () => this.cycleStats() },
+        { group, label: fs ? 'Exit fullscreen' : 'Fullscreen', icon: fs ? 'contract' : 'expand', run: () => this.toggleFullscreen() }
+      )
+      for (const d of this.displays) {
+        if (d.id === this.selectedDisplayId) continue
+        out.push({ group, label: `Switch to display ${displayNumber(this.displays, d.id)}`, detail: displaySize(d), icon: 'monitor', run: () => this.switchDisplay(d.id) })
+      }
+      out.push({ group, label: 'Session settings', keywords: 'bitrate frame rate fps scaling', icon: 'sliders', run: () => this.openMenu('settings') })
+      if (this.canSendKeys) {
+        for (const s of Object.values(SHORTCUTS).flat(2)) {
+          out.push({ group: 'Send shortcut', label: s.label, detail: s.keys.join(' '), keywords: 'send shortcut keys', icon: 'keyboard', searchOnly: true, keep: true, run: () => this.sendChord(s.codes) })
+        }
+      }
+    }
+    out.push({ group, label: 'Disconnect', icon: 'close', run: () => this.cbs.onBack() })
+    return out
   }
 
   private async connect(): Promise<void> {
     if (this.destroyed || this.connecting || this.reconnectTimer !== undefined) return
-    this.connecting = true
-    this.cbs.onStatusChange(this.attempt > 0 ? 'reconnecting' : 'connecting')
-
     const fingerprints = this.activeFingerprints()
     if (fingerprints.length === 0 && !this.config.trustedCert) {
-      this.connecting = false
-      this.cbs.onError('No fingerprint configured, and this connection is not marked as using a trusted certificate')
-      this.cbs.onStatusChange('disconnected')
+      this.fail(NO_FINGERPRINT)
+      return
+    }
+    // Nothing touches the network until the gate has supplied a token.
+    if (!this.sessionToken) {
+      this.askToken(this.gate)
       return
     }
 
-    const url = wtUrl(this.config.host, this.config.port, this.config.token)
+    this.connecting = true
+    this.setStatus(this.attempt > 0 ? 'reconnecting' : 'connecting')
+    const url = wtUrl(this.config.host, this.config.port, this.sessionToken)
     debugLog('Connecting to', wtUrl(this.config.host, this.config.port), fingerprints.length ? `(${fingerprints.length} pinned fingerprint(s))` : '(trusted certificate)')
     try {
       await this.transport.connect({ url, fingerprints })
@@ -176,16 +853,53 @@ export class StreamPanel {
         return
       }
       this.attempt = 0
-      this.cbs.onStatusChange('connected')
+      this.lastError = ''
+      this.everConnected = true
+      this.authenticated = true
+      // Revealing helps fix a typo; it must not outlast the token working, or
+      // a later gate (possibly auto-revealed, unattended) shows it in clear.
+      this.tokenShown = false
+      this.cbs.onOutcome?.(true)
+      this.setStatus('connected')
       // The agent pushes `displays` unprompted right after connecting; this
       // request is a fallback for agents that do not (or when the push failed).
       this.transport.listDisplays()
+      this.maybeStart()
     } catch (e) {
       this.connecting = false
-      const msg = `Connection failed: ${(e as Error).message}`
+      if (this.destroyed) return
+      const msg = `Connection failed: ${redactToken((e as Error).message)}`
       debugLog(msg)
-      this.scheduleReconnect(msg)
+      if (this.authenticated) {
+        this.scheduleReconnect(msg)
+        return
+      }
+      // A token that has never worked is not worth retrying on a timer: a
+      // refusal looks like any other failed handshake, so the user decides.
+      this.transport.close()
+      this.lastError = msg.replace(/^Connection failed: /, '')
+      this.cbs.onError(msg)
+      this.cbs.onOutcome?.(false)
+      this.askToken('failed')
     }
+  }
+
+  // Skips the remaining backoff (or starts over after giving up) through the
+  // same connect path the timer uses.
+  retry(): void {
+    if (this.destroyed || this.connecting) return
+    if (this.reconnectTimer !== undefined) window.clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = undefined
+    this.attempt = 0
+    this.lastError = ''
+    void this.connect()
+  }
+
+  private fail(message: string): void {
+    this.lastError = message
+    this.cbs.onError(message)
+    this.cbs.onOutcome?.(false)
+    this.setStatus('disconnected')
   }
 
   // Pinned hashes for this connection. Empty means "let the browser validate
@@ -200,20 +914,27 @@ export class StreamPanel {
   // report the same drop, so only the first one gets to arm a timer.
   private scheduleReconnect(reason: string): void {
     if (this.destroyed || this.connecting || this.reconnectTimer !== undefined) return
+    if (this.live) this.snapshot()
     this.transport.close()
     this.decoder.reset()
+    this.live = false
+    this.starting = false
+    this.switching = false
+    this.pendingStops = 0
+    this.halt = null
     if (this.streaming) {
       this.streaming = false
-      this.input.detach()
+      this.syncInput()
     }
     this.displays = []
-    this.updateToolbar()
+    this.displaysKnown = false
+    this.lastError = reason.replace(/^Connection failed: /, '')
 
     if (this.attempt >= RECONNECT_MAX_ATTEMPTS) {
       debugLog('Giving up after', this.attempt, 'reconnect attempts')
-      this.cbs.onError(`${reason} \u2014 gave up after ${this.attempt} reconnect attempts`)
-      this.cbs.onStatusChange('disconnected')
-      toast('Connection lost \u2014 reconnect attempts exhausted', 'err')
+      this.cbs.onError(`${reason}; gave up after ${this.attempt} reconnect attempts`)
+      this.cbs.onOutcome?.(false)
+      this.askToken('lost')
       return
     }
 
@@ -221,44 +942,87 @@ export class StreamPanel {
     const ceiling = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** this.attempt)
     const delay = Math.round(Math.random() * ceiling)
     this.attempt++
+    this.reconnectAt = Date.now() + delay
     debugLog(`Reconnecting in ${delay}ms (attempt ${this.attempt}/${RECONNECT_MAX_ATTEMPTS})`)
-    this.cbs.onStatusChange('reconnecting')
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = undefined
       void this.connect()
     }, delay)
+    this.setStatus('reconnecting')
+  }
+
+  // Once connected, the first display streams without being asked for.
+  private maybeStart(): void {
+    if (this.status !== 'connected' || this.streaming || this.starting || this.halt || !this.displaysKnown) return
+    if (!this.displays.length) {
+      this.halt = { title: 'No displays to stream', detail: 'The agent reported no displays on this computer.', resume: false }
+      this.render()
+      return
+    }
+    this.startStream()
   }
 
   private handleMessage(msg: ControlMessage): void {
     debugLog('Control message:', msg.type)
     switch (msg.type) {
-      case 'displays':
+      case 'displays': {
+        const changed = JSON.stringify(msg.displays) !== JSON.stringify(this.displays)
         this.displays = msg.displays
+        this.displaysKnown = true
         if (msg.displays.length > 0 && !this.displays.some(d => d.id === this.selectedDisplayId)) {
           this.selectedDisplayId = msg.displays[0].id
         }
-        this.updateToolbar()
+        this.maybeStart()
+        if (changed) this.render()
         break
+      }
       case 'started':
         this.streaming = true
-        this.stats.update({ width: msg.width, height: msg.height })
-        this.cbs.onStatusChange('streaming')
-        this.setInputEnabled(this.inputEnabled)
-        this.updateToolbar()
-        toast(`Streaming ${msg.width}\u00d7${msg.height}`, 'ok')
+        this.starting = false
+        this.stats.update({
+          width: msg.width,
+          height: msg.height,
+          codec: msg.codec,
+          targetFps: this.prefs.fps,
+          targetBitrate: bitrateBps(this.prefs.bitrate) ?? 0
+        })
+        this.setStatus('streaming')
+        this.syncInput()
         break
       case 'stopped':
+        // The reply to a restart's `stop`; its `start` is already on the way.
+        if (this.pendingStops > 0) {
+          this.pendingStops--
+          break
+        }
         this.streaming = false
-        this.displays = []
+        this.starting = false
+        this.switching = false
+        this.live = false
         this.decoder.reset()
-        this.input.detach()
-        this.cbs.onStatusChange('connected')
-        this.updateToolbar()
-        // Ask for displays again so the panel returns to a usable state.
+        this.syncInput()
+        this.halt = { title: 'Stream stopped', detail: 'The agent ended the stream.', resume: true }
+        this.setStatus('connected')
+        // Ask for displays again so Resume starts one that still exists.
         this.transport.listDisplays()
         break
       case 'stream-ended':
-        this.scheduleReconnect('Session ended')
+        // The agent ended the stream itself; unlike a transport drop, this
+        // session is still connected. Never auto-restart it: when another
+        // viewer owns the stream, doing so would fight their stop.
+        this.streaming = false
+        this.starting = false
+        this.switching = false
+        this.pendingStops = 0
+        this.live = false
+        this.decoder.reset()
+        this.syncInput()
+        this.halt = { title: 'Stream ended', detail: 'The agent ended this stream.', resume: true }
+        this.setStatus('connected')
+        this.transport.listDisplays()
+        break
+      case 'transport-closed':
+        this.scheduleReconnect('Connection closed')
         break
       case 'error':
         this.handleError(msg.message)
@@ -280,14 +1044,26 @@ export class StreamPanel {
     const unknown = /^unknown type: /.test(message)
     if (!unknown) {
       this.cbs.onError(message)
-      toast(`Agent: ${message}`, 'err')
+      if (this.starting) {
+        // With nothing streaming yet, the refusal belongs on the panel.
+        this.starting = false
+        this.switching = false
+        this.halt = { title: 'Couldn\u2019t start the stream', detail: message, resume: true }
+        // A rejected restart leaves the session connected rather than streaming;
+        // otherwise Resume is suppressed by maybeStart's connected-status check.
+        this.setStatus('connected')
+      } else {
+        toast(`Agent: ${message}`, 'err')
+      }
       return
     }
     debugLog('Agent does not support this message:', message)
-    if (message === 'unknown type: input' && this.inputEnabled) {
+    if (message === 'unknown type: input' && !this.inputUnsupported) {
       // Every forwarded event would bounce back as an error; stop sending.
-      this.setInputEnabled(false)
-      toast('Agent has no input handler \u2014 remote input disabled', 'info')
+      this.inputUnsupported = true
+      this.syncInput()
+      this.menu.refresh()
+      toast('The agent has no input handler, so remote input is off', 'info')
     }
   }
 
@@ -308,29 +1084,72 @@ export class StreamPanel {
   }
 
   private startStream(): void {
-    this.decoder.configure('h264', undefined, undefined, REQUESTED_FPS)
-    this.transport.start(this.selectedDisplayId, { fps: REQUESTED_FPS })
+    this.live = false
+    this.starting = true
+    this.halt = null
+    this.mediaPtsBase = 0
+    this.mediaAtBase = 0
+    this.mediaLagMs = 0
+    // The frame rate is also the decoder's timestamp base, so the two must agree.
+    this.decoder.configure('h264', undefined, undefined, this.prefs.fps)
+    const bitrate = bitrateBps(this.prefs.bitrate)
+    this.transport.start(this.selectedDisplayId, bitrate ? { fps: this.prefs.fps, bitrate } : { fps: this.prefs.fps })
   }
 
-  toggleStats(): void {
-    this.stats.toggle()
-  }
-
-  private stopStream(): void {
-    this.transport.stop()
-    this.streaming = false
-    this.decoder.reset()
-    this.input.detach()
-    this.updateToolbar()
+  // A small still of the last frame for the home card and the reconnect
+  // panel. Kept in memory only.
+  private snapshot(): void {
+    const { width, height } = this.canvas
+    if (!width || !height) return
+    try {
+      const c = document.createElement('canvas')
+      c.width = 480
+      c.height = Math.round(480 * height / width)
+      c.getContext('2d')?.drawImage(this.canvas, 0, 0, c.width, c.height)
+      thumbnails.set(this.config.id, c.toDataURL('image/jpeg', 0.75))
+    } catch {
+      /* best effort */
+    }
   }
 
   destroy(): void {
+    if (this.everLive) this.snapshot()
     this.destroyed = true
     if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer)
     this.reconnectTimer = undefined
+    window.clearInterval(this.countdownTimer)
+    window.clearTimeout(this.toolbarTimer)
+    document.removeEventListener('fullscreenchange', this.onFullscreen)
+    document.removeEventListener('pointerlockchange', this.onPointerLock)
+    window.removeEventListener('resize', this.onResize)
+    this.root.removeEventListener('pointermove', this.onMove)
+    this.menu.close(false)
+    this.picker.pop.close(false)
+    if (this.keysLocked) keyboardApi()?.unlock?.()
+    this.tokenDraft = ''
+    this.sessionToken = ''
     this.input.detach()
     this.transport.close()
     this.decoder.close()
-    this.root.innerHTML = ''
+    this.root.replaceChildren()
+    delete this.root.dataset.state
   }
+}
+
+// Browsers can echo the connect URL in an error (an invalid one, say); its
+// token query must reach neither the log nor the screen.
+function redactToken(text: string): string {
+  return text.replace(/([?&]token=)[^&#\s'"]*/gi, '$1[redacted]')
+}
+
+function progress(): HTMLElement {
+  return el('div', { class: 'progress', role: 'progressbar', 'aria-label': 'Working' })
+}
+
+function divider(): HTMLElement {
+  return el('span', { class: 'vr', 'aria-hidden': 'true' })
+}
+
+function keyboardApi(): { lock?: (codes?: string[]) => Promise<void>, unlock?: () => void } | undefined {
+  return (navigator as Navigator & { keyboard?: { lock?: (codes?: string[]) => Promise<void>, unlock?: () => void } }).keyboard
 }

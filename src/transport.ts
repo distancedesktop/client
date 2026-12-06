@@ -12,6 +12,8 @@ export interface ConnectOptions {
 export interface TransportStats {
   bitrate: number
   rtt: number
+  // performance.now() when rtt was measured; 0 when never measured.
+  rttAt: number
   rxBytes: number
 }
 
@@ -42,8 +44,12 @@ export class Transport {
   private lastWindow = performance.now()
   private bitrate = 0
 
-  private pendingSince = 0
+  // Control messages and their replies are ordered on the same stream. Each
+  // display/start request gets its own timestamp, so back-to-back requests do
+  // not overwrite one another's round-trip measurement.
+  private pendingSince: number[] = []
   private rtt = 0
+  private rttAt = 0
 
   private statsTimer: number | undefined
   private closed = false
@@ -73,7 +79,7 @@ export class Transport {
     // which transport is reporting.
     const notifyIfCurrent = () => {
       if (this.closed || this.wt !== wt) return
-      this.msgHandler?.({ type: 'stream-ended' })
+      this.msgHandler?.({ type: 'transport-closed' })
     }
     wt.closed.then(notifyIfCurrent, notifyIfCurrent).catch(() => { /* session closed */ })
 
@@ -92,11 +98,11 @@ export class Transport {
   send(msg: ClientMessage): void {
     if (!this.ctrlWriter) throw new Error('not connected')
     if (msg.type === 'list-displays' || msg.type === 'start') {
-      this.pendingSince = performance.now()
+      this.pendingSince.push(performance.now())
     }
     const bytes = this.enc.encode(JSON.stringify(msg) + '\n')
     this.ctrlWriter.write(bytes).catch(() => {
-      if (!this.closed) this.msgHandler?.({ type: 'stream-ended' })
+      if (!this.closed) this.msgHandler?.({ type: 'transport-closed' })
     })
   }
 
@@ -113,7 +119,7 @@ export class Transport {
   }
 
   getStats(): TransportStats {
-    return { bitrate: this.bitrate, rtt: this.rtt, rxBytes: this.rxBytes }
+    return { bitrate: this.bitrate, rtt: this.rtt, rttAt: this.rttAt, rxBytes: this.rxBytes }
   }
 
   close(): void {
@@ -130,7 +136,8 @@ export class Transport {
     this.windowBytes = 0
     this.bitrate = 0
     this.rtt = 0
-    this.pendingSince = 0
+    this.rttAt = 0
+    this.pendingSince = []
   }
 
   private async readControlLoop(): Promise<void> {
@@ -150,9 +157,9 @@ export class Transport {
           if (!text) continue
           let msg: ControlMessage
           try { msg = JSON.parse(text) } catch { continue }
-          if ((msg.type === 'displays' || msg.type === 'started') && this.pendingSince) {
-            this.rtt = Math.round(performance.now() - this.pendingSince)
-            this.pendingSince = 0
+          if ((msg.type === 'displays' || msg.type === 'started') && this.pendingSince.length) {
+            this.rttAt = performance.now()
+            this.rtt = Math.round(this.rttAt - this.pendingSince.shift()!)
           }
           this.msgHandler?.(msg)
         }

@@ -6,8 +6,6 @@ type Send = (msg: InputMessage) => void
  * Captures local input and serializes it to the control bidi stream.
  *
  * - Pointer Lock gives relative mouse motion (movementX/Y) with no clipping.
- * - Keyboard Lock captures key events the browser would otherwise consume
- *   (Tab, F-keys, ...).
  * - Wheel and multi-touch (normalized 0..1) are forwarded for remote injection.
  *
  * The agent injects these events only for the active stream owner.
@@ -37,8 +35,7 @@ export class InputController {
     this.on(document, 'pointerlockchange', () => {
       this.locked = document.pointerLockElement === target
       target.classList.toggle('locked', this.locked)
-      if (this.locked) this.tryKeyboardLock()
-      else this.releaseHeld()
+      if (!this.locked) this.releaseHeld()
     })
 
     this.on(target, 'mousemove', (e) => {
@@ -109,15 +106,6 @@ export class InputController {
     this.bound.push([t, type, fn as EventListener, opts ?? false])
   }
 
-  private tryKeyboardLock(): void {
-    const kb = (navigator as Navigator & { keyboard?: { lock?: (codes?: string[]) => Promise<void> } }).keyboard
-    if (!kb?.lock) return
-    // Best-effort: capture a broad set of keys. Failures are non-fatal.
-    kb.lock(LOCK_KEYS).catch(() => {
-      /* keyboard lock may require a transient activation; ignore */
-    })
-  }
-
   private onKey(e: KeyboardEvent, down: boolean): void {
     if (!this.locked) return
     // Stop the page from acting on keys we forward (scroll, find, ...).
@@ -148,18 +136,41 @@ export class InputController {
     if (!target) return
     e.preventDefault()
     const rect = target.getBoundingClientRect()
+    const content = contentRect(target, rect)
     const touches = e.changedTouches
     for (let i = 0; i < touches.length; i++) {
       const t = touches[i]
-      const x = rect.width ? (t.clientX - rect.left) / rect.width : 0
-      const y = rect.height ? (t.clientY - rect.top) / rect.height : 0
+      const rawX = content.width ? (t.clientX - content.left) / content.width : 0
+      const rawY = content.height ? (t.clientY - content.top) / content.height : 0
+      // Fit mode can letterbox the remote inside the canvas element. A touch in
+      // the bars has no remote pixel; ignore it, while clamping a drag that
+      // crosses the edge so the contact remains continuous.
+      if (phase === 'start' && (rawX < 0 || rawX > 1 || rawY < 0 || rawY > 1)) continue
+      const x = Math.min(1, Math.max(0, rawX))
+      const y = Math.min(1, Math.max(0, rawY))
       this.send({ type: 'input', kind: 'touch', id: t.identifier, x, y, phase })
     }
+  }
+}
+
+function contentRect(target: HTMLElement, rect: DOMRect): { left: number, top: number, width: number, height: number } {
+  const canvas = target as HTMLCanvasElement
+  const sourceWidth = canvas.width
+  const sourceHeight = canvas.height
+  if (!sourceWidth || !sourceHeight || !rect.width || !rect.height) return rect
+  if (getComputedStyle(target).objectFit !== 'contain') return rect
+  const scale = Math.min(rect.width / sourceWidth, rect.height / sourceHeight)
+  const width = sourceWidth * scale
+  const height = sourceHeight * scale
+  return {
+    left: rect.left + (rect.width - width) / 2,
+    top: rect.top + (rect.height - height) / 2,
+    width,
+    height
   }
 }
 
 const FN_KEYS = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12']
 const ARROW_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']
 
-const LOCK_KEYS = ['Tab', 'Space', ...ARROW_KEYS, ...FN_KEYS]
 const SWALLOW_KEYS = ['Tab', 'Space', ...ARROW_KEYS, "'", '/', ...FN_KEYS]

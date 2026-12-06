@@ -1,67 +1,115 @@
 import './style.css'
 import type { ConnectionConfig } from './types'
-import { Sidebar, loadConnections, saveConnections } from './ui/sidebar'
+import { forgetHistory, lastFailed, loadConnections, loadHistory, recordOutcome, saveConnections, shortSeen, thumbnails } from './store'
 import { StreamPanel } from './ui/stream'
 import { DebugOverlay } from './ui/debug'
+import { Home } from './ui/home'
+import { ComputerDialog } from './ui/computer-dialog'
+import { SettingsDialog } from './ui/settings-dialog'
+import { CommandOverlay, type Command } from './ui/palette'
+import { kbds, modKey } from './ui/controls'
 import { $, debugLog } from './util'
 
-const sidebarEl = $('#sidebar')
-const placeholderEl = $('#stream-placeholder')
-const streamPanelEl = $('#stream-panel')
-const debugEl = $('#debug-overlay')
-
-const debugOverlay = new DebugOverlay(debugEl)
-void debugOverlay
+const appEl = $('#app')
+const homeEl = $('#home')
+const sessionEl = $('#session')
+const debugOverlay = new DebugOverlay($('#debug-overlay'))
+const settingsDialog = new SettingsDialog()
+const commandOverlay = new CommandOverlay()
 
 let activePanel: StreamPanel | null = null
 let activeId: string | null = null
 
-const sidebar = new Sidebar(sidebarEl, {
-  onSelect(config: ConnectionConfig) {
-    if (activeId === config.id) return
-    destroyPanel()
-    activeId = config.id
-    placeholderEl.classList.add('hidden')
-    streamPanelEl.classList.remove('hidden')
-    sidebar.updateStatus(config.id, 'connecting')
-    activePanel = new StreamPanel(streamPanelEl, config, {
-      onStatusChange(status: string) {
-        sidebar.updateStatus(config.id, status)
-      },
-      onError(message: string) {
-        debugLog('Error:', message)
-      },
-      onConfigChange() {
-        sidebar.reload()
-      },
-      onBack() {
-        destroyPanel()
-        activeId = null
-        streamPanelEl.classList.add('hidden')
-        placeholderEl.classList.remove('hidden')
-      }
-    })
+const computerDialog = new ComputerDialog({
+  onAdd(config) {
+    saveConnections([...loadConnections(), config])
+    home.render()
+    // Nothing else is open, so the new connection is what the user wants to see.
+    if (!activePanel) openSession(config)
   },
-  onDelete(id: string) {
-    const conns = loadConnections().filter(c => c.id !== id)
-    saveConnections(conns)
-    if (activeId === id) {
-      destroyPanel()
-      activeId = null
-      streamPanelEl.classList.add('hidden')
-      placeholderEl.classList.remove('hidden')
-    }
-    sidebar.setConnections(conns)
-  },
-  onAdd(config: ConnectionConfig) {
+  onUpdate(config) {
     const conns = loadConnections()
-    conns.push(config)
-    saveConnections(conns)
-    sidebar.setConnections(conns)
-  }
+    const prev = conns.find(c => c.id === config.id)
+    saveConnections(conns.map(c => c.id === config.id ? config : c))
+    home.render()
+    if (activeId !== config.id || !activePanel || !prev) return
+    const reconnect = prev.host !== config.host || prev.port !== config.port ||
+      !!prev.trustedCert !== !!config.trustedCert || prev.fingerprints.join() !== config.fingerprints.join()
+    // A new endpoint is a new session, so the token is asked for again. A draft
+    // typed into a gate that never connected comes along: fixing the address
+    // after a failed attempt should not mean pasting the token again.
+    if (reconnect) openSession(config, activePanel.gateDraft)
+    else {
+      activePanel.rename(config.name)
+      setTitle(config.name)
+    }
+  },
+  onRemove: removeConnection
 })
 
-sidebar.render()
+const home = new Home(homeEl, {
+  onConnect: (conn) => openSession(conn),
+  onAdd: (prefill) => computerDialog.open(null, prefill),
+  onEdit: (conn) => computerDialog.open(conn),
+  onRemove: (conn) => removeConnection(conn.id),
+  onSettings: () => settingsDialog.open(),
+  onShowLog: () => debugOverlay.show()
+})
+
+function removeConnection(id: string): void {
+  saveConnections(loadConnections().filter(c => c.id !== id))
+  forgetHistory(id)
+  thumbnails.delete(id)
+  if (activeId === id) closeSession()
+  home.render()
+  home.focusSearch()
+}
+
+function openSession(config: ConnectionConfig, tokenDraft = ''): void {
+  destroyPanel()
+  activeId = config.id
+  appEl.dataset.view = 'session'
+  homeEl.inert = true
+  sessionEl.hidden = false
+  setTitle(config.name)
+  activePanel = new StreamPanel(sessionEl, config, {
+    onStatusChange(status: string) {
+      appEl.dataset.session = status
+    },
+    onError(message: string) {
+      debugLog('Error:', message)
+    },
+    onConfigChange() {
+      home.render()
+    },
+    onOutcome(ok: boolean) {
+      recordOutcome(config.id, ok)
+    },
+    onBack: closeSession,
+    onEdit: editActive,
+    onShowLog() {
+      debugOverlay.show()
+    },
+    onCommands: openCommands
+  }, tokenDraft)
+  // Every session starts at its token gate; the field is the next thing to use.
+  activePanel.focusGate()
+}
+
+function closeSession(): void {
+  const id = activeId
+  destroyPanel()
+  activeId = null
+  delete appEl.dataset.view
+  delete appEl.dataset.session
+  sessionEl.hidden = true
+  homeEl.inert = false
+  commandOverlay.close()
+  if (document.fullscreenElement) void document.exitFullscreen()
+  setTitle('')
+  home.render()
+  if (id) home.focusCard(id)
+}
 
 function destroyPanel(): void {
   if (activePanel) {
@@ -70,8 +118,73 @@ function destroyPanel(): void {
   }
 }
 
-window.addEventListener('keydown', (e) => {
-  if ((e.key === '~' || e.key === '`') && activePanel) {
-    activePanel.toggleStats()
+function editActive(): void {
+  const conn = loadConnections().find(c => c.id === activeId)
+  if (conn) computerDialog.open(conn)
+}
+
+// ⌘K: the palette over a session; on home the search field is the palette.
+function openCommands(): void {
+  if (!activePanel) {
+    home.focusSearch(true)
+    return
   }
+  if (appEl.dataset.session !== 'token') commandOverlay.open(sessionCommands)
+}
+
+function sessionCommands(): Command[] {
+  const items = activePanel?.commands() ?? []
+  const history = loadHistory()
+  const mod = modKey()
+  const conns = loadConnections()
+  for (const c of conns) {
+    if (c.id === activeId) continue
+    const seen = history[c.id]
+    items.push({
+      group: 'Switch computer',
+      label: c.name,
+      detail: c.host,
+      thumb: { src: thumbnails.get(c.id), bad: lastFailed(seen) },
+      right: [shortSeen(seen)],
+      run: () => openSession(c)
+    })
+  }
+  const name = conns.find(c => c.id === activeId)?.name ?? ''
+  items.push(
+    { group: 'More', label: `Edit ${name}`, icon: 'edit', right: kbds(mod, 'E'), run: editActive },
+    { group: 'More', label: 'Connection log', keywords: 'debug', icon: 'log', right: kbds(mod, '\u21e7', 'D'), run: () => debugOverlay.show() },
+    { group: 'More', label: 'Settings', keywords: 'preferences defaults', icon: 'gear', run: () => settingsDialog.open() }
+  )
+  return items
+}
+
+function setTitle(name: string): void {
+  document.title = name ? `${name} \u00b7 Distance` : 'Distance'
+}
+
+function isTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target instanceof HTMLInputElement) return !['checkbox', 'radio', 'button', 'submit'].includes(target.type)
+  return target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement || target.isContentEditable
+}
+
+window.addEventListener('keydown', (e) => {
+  // Under pointer lock every key belongs to the remote desktop.
+  if (document.pointerLockElement || e.defaultPrevented) return
+  const mod = (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey
+  const key = e.key.toLowerCase()
+  if (mod && key === 'k') {
+    e.preventDefault()
+    if (commandOverlay.isOpen) commandOverlay.close()
+    else if (!document.querySelector('dialog[open]')) openCommands()
+    return
+  }
+  if (document.querySelector('dialog[open]')) return
+  if (mod && key === 'e' && activePanel) {
+    e.preventDefault()
+    editActive()
+    return
+  }
+  if (isTyping(e.target) || e.metaKey || e.ctrlKey || e.altKey) return
+  if ((e.key === '~' || e.key === '`') && activePanel) activePanel.cycleStats()
 })

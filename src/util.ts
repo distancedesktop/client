@@ -23,7 +23,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(
 export function formatBitrate(bps: number): string {
   if (bps < 1000) return `${bps.toFixed(0)} bps`
   if (bps < 1_000_000) return `${(bps / 1000).toFixed(0)} kbps`
-  return `${(bps / 1_000_000).toFixed(2)} Mbps`
+  return `${(bps / 1_000_000).toFixed(1)} Mbps`
 }
 
 let toastTimer: number | undefined
@@ -31,7 +31,8 @@ export function toast(msg: string, kind: 'info' | 'err' | 'ok' = 'info', ms = 32
   const t = document.getElementById('toast')
   if (!t) return
   t.textContent = msg
-  t.className = `toast ${kind === 'info' ? '' : kind}`
+  t.className = `toast ${kind}`
+  t.onclick = () => t.classList.add('hidden')
   if (toastTimer) window.clearTimeout(toastTimer)
   toastTimer = window.setTimeout(() => t.classList.add('hidden'), ms)
 }

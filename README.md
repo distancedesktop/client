@@ -22,12 +22,27 @@ SHA-256 certificate fingerprint the agent prints on startup.
 
 Every connection also needs the agent's **viewer token**: the agent refuses
 viewers without it. Show it on the agent machine with
-`distance-agent --print-token`. The client sends it as `?token=` on the
-WebTransport URL (browsers cannot set headers on a WebTransport CONNECT) and
-stores it with the connection in this browser's local storage. Connections
-saved before this change have no token and are refused until re-added.
+`distance-agent --print-token`. The token is not part of a saved connection:
+the client asks for it each time you open one, before connecting, and sends it
+as `?token=` on the WebTransport URL (browsers cannot set headers on a
+WebTransport CONNECT). It is kept only in memory for that viewing session,
+where automatic reconnects reuse it, and is never written to local storage or
+the connection log. If the first connect fails, or reconnects run out, the
+client asks again with what you typed still filled in. Changing a connection's
+address or certificate starts a new session, which asks for the token again.
+Tokens saved with hosts by older clients are scrubbed from local storage on
+the next load.
 
-Tick **Trusted certificate** and leave the fingerprint blank only when the agent
+Once connected, the client streams the agent's first display straight away;
+the toolbar's display picker switches displays, and the ⋯ menu holds input
+toggles, shortcuts, stats and per-session settings. Frame rate and bitrate are
+only sent with `start`, so changing them restarts the stream. **Settings** (the
+gear on the home screen) are defaults for new sessions, kept in this browser's
+local storage. Audio, microphone, clipboard, gamepad and decoder choices are
+stored for later but marked as not supported yet: the agent protocol has no
+messages for them.
+
+Choose **Trusted CA** instead of a fingerprint only when the agent
 presents a **CA-trusted** certificate — served through a reverse proxy, or run
 with `--cert`/`--key` pointing at a real certificate for that hostname. That mode
 omits `serverCertificateHashes` entirely and relies on normal browser PKI
