@@ -6,8 +6,6 @@ type Send = (msg: InputMessage) => void
  * Captures local input and serializes it to the control bidi stream.
  *
  * - Pointer Lock gives relative mouse motion (movementX/Y) with no clipping.
- * - Keyboard Lock captures key events the browser would otherwise consume
- *   (Tab, F-keys, ...).
  * - Wheel and multi-touch (normalized 0..1) are forwarded for remote injection.
  *
  * The agent injects these events only for the active stream owner.
@@ -37,8 +35,7 @@ export class InputController {
     this.on(document, 'pointerlockchange', () => {
       this.locked = document.pointerLockElement === target
       target.classList.toggle('locked', this.locked)
-      if (this.locked) this.tryKeyboardLock()
-      else this.releaseHeld()
+      if (!this.locked) this.releaseHeld()
     })
 
     this.on(target, 'mousemove', (e) => {
@@ -109,15 +106,6 @@ export class InputController {
     this.bound.push([t, type, fn as EventListener, opts ?? false])
   }
 
-  private tryKeyboardLock(): void {
-    const kb = (navigator as Navigator & { keyboard?: { lock?: (codes?: string[]) => Promise<void> } }).keyboard
-    if (!kb?.lock) return
-    // Best-effort: capture a broad set of keys. Failures are non-fatal.
-    kb.lock(LOCK_KEYS).catch(() => {
-      /* keyboard lock may require a transient activation; ignore */
-    })
-  }
-
   private onKey(e: KeyboardEvent, down: boolean): void {
     if (!this.locked) return
     // Stop the page from acting on keys we forward (scroll, find, ...).
@@ -161,5 +149,4 @@ export class InputController {
 const FN_KEYS = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12']
 const ARROW_KEYS = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']
 
-const LOCK_KEYS = ['Tab', 'Space', ...ARROW_KEYS, ...FN_KEYS]
 const SWALLOW_KEYS = ['Tab', 'Space', ...ARROW_KEYS, "'", '/', ...FN_KEYS]
