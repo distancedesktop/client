@@ -419,12 +419,16 @@ function authEndpoints(ticketPrefix = 'ticket') {
   const state = { calls: [], tickets: 0, nonce: new Uint8Array(32) }
   return {
     state,
+    async get(path) {
+      if (path === '/api/info') return { spki_hash: pairedSpkiHex }
+      throw new Error(`unexpected endpoint ${path}`)
+    },
     async post(path, body) {
       state.calls.push({ path, body: structuredClone(body) })
       if (path === '/auth/v1/challenge') {
         state.nonce = new Uint8Array(32).fill(state.tickets + 1)
         const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes), agentSecret)
-        return { nonce: b64urlEncode(state.nonce), agent_sig: b64urlEncode(sig), spki_hash: pairedSpkiHex }
+        return { nonce: b64urlEncode(state.nonce), agent_sig: b64urlEncode(sig) }
       }
       if (path === '/auth/v1/response') {
         const signed = concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes)

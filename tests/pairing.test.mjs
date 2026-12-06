@@ -58,7 +58,7 @@ test('SPAKE2 and confirmations match the independently generated shared vector',
   const shared = finishSpake2(started.state, hexToBytes(vector.pake_msg_B))
   assert.equal(bytesToHex(shared), vector.K)
 
-  const transcript = pairingTranscript(started.message, hexToBytes(vector.pake_msg_B), shared, vector.session_id, vector.client_name)
+  const transcript = pairingTranscript(started.message, vector.client_name, hexToBytes(vector.pake_msg_B), vector.session_id)
   assert.equal(bytesToHex(transcript), vector.transcript_sha256)
   const keys = pairKeys(shared)
   assert.equal(bytesToHex(keys.confirm), vector.k_confirm)
@@ -72,6 +72,10 @@ test('SPAKE2 and confirmations match the independently generated shared vector',
   const agentPlain = concatBytes(hexToBytes(vector.agent_pubkey), hexToBytes(vector.agent_spki))
   const sealedB = await aesSeal(keys.seal, agentPlain, hexToBytes(vector.agent_nonce))
   assert.equal(bytesToHex(sealedB), vector.sealed_B)
+
+  assert.throws(() => finishSpake2(started.state, started.message), /reflected SPAKE2 message/)
+  const identityPoint = concatBytes(new Uint8Array([1]), new Uint8Array(31))
+  assert.throws(() => finishSpake2(started.state, identityPoint), /invalid SPAKE2 identity message/)
 })
 
 class MockPairingAgent {
@@ -83,6 +87,11 @@ class MockPairingAgent {
     this.requests = []
     this.wrongAttempts = 0
     this.ticketCounter = 0
+  }
+
+  async get(path) {
+    if (path === '/api/info') return { spki_hash: bytesToHex(this.spki) }
+    throw new AgentHttpError(404, 'not found')
   }
 
   async post(path, body) {
@@ -111,7 +120,7 @@ class MockPairingAgent {
     assert.equal(body.session_id, session.id)
     const shared = finishSpake2Agent(session.state, session.messageA)
     const keys = pairKeys(shared)
-    const transcript = pairingTranscript(session.messageA, session.messageB, shared, session.id, session.clientName)
+    const transcript = pairingTranscript(session.messageA, session.clientName, session.messageB, session.id)
     const expectedA = hmac(sha256, keys.confirm, concatBytes(utf8('A'), transcript))
     if (!equalBytes(expectedA, b64urlDecode(body.confirm_A))) {
       this.wrongAttempts++
@@ -127,9 +136,8 @@ class MockPairingAgent {
   challenge(body) {
     this.lastDeviceId = body.device_id
     this.nonce = new Uint8Array(32).fill(3)
-    const spkiHash = bytesToHex(this.spki)
     const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), this.nonce, this.spki), this.agentSecret)
-    return { nonce: b64urlEncode(this.nonce), agent_sig: b64urlEncode(sig), spki_hash: spkiHash }
+    return { nonce: b64urlEncode(this.nonce), agent_sig: b64urlEncode(sig) }
   }
 
   response(body) {

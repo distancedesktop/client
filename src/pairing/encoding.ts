@@ -61,6 +61,12 @@ export function bytesToBigIntBE(bytes: Uint8Array): bigint {
   return out
 }
 
+export function bytesToBigIntLE(bytes: Uint8Array): bigint {
+  let out = 0n
+  for (let i = bytes.length - 1; i >= 0; i--) out = (out << 8n) | BigInt(bytes[i])
+  return out
+}
+
 export function bigIntToBytesBE(value: bigint, length: number): Uint8Array {
   const out = new Uint8Array(length)
   let v = value

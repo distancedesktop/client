@@ -1,6 +1,7 @@
 import { ed25519 } from '@noble/curves/ed25519'
 import { sha256 } from '@noble/hashes/sha256'
-import { bytesToBigIntBE, concatBytes, lengthPrefixed, utf8 } from './encoding'
+import { sha512 } from '@noble/hashes/sha512'
+import { bytesToBigIntBE, bytesToBigIntLE, concatBytes, equalBytes, lengthPrefixed, utf8 } from './encoding'
 
 const Point = ed25519.Point
 const ORDER = ed25519.CURVE.n
@@ -13,14 +14,13 @@ const N = Point.fromHex('d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba8
 export const CLIENT_IDENTITY = 'distance-client'
 export const AGENT_IDENTITY = 'distance-agent'
 
-// The shared spec says the password is the six ASCII digits but does not say
-// how SPAKE2 turns it into a scalar. This is the client implementation's
-// deterministic derivation, documented as a protocol deviation/interop input:
-// big-endian SHA-256(domain || digits), reduced modulo the edwards25519 order.
+// SHA-512(domain || NUL || digits), interpreted little-endian and reduced
+// modulo the edwards25519 order. This derivation is the pairing protocol's
+// concrete deviation from the original shared spec, which left it undefined.
 export function passwordScalar(code: string): bigint {
   if (!/^\d{6}$/.test(code)) throw new Error('pairing code must be six digits')
-  const digest = sha256(concatBytes(utf8('distance-pair-v1 password'), utf8(code)))
-  return bytesToBigIntBE(digest) % ORDER
+  const digest = sha512(concatBytes(utf8('distance-pair-v1-password'), new Uint8Array([0]), utf8(code)))
+  return bytesToBigIntLE(digest) % ORDER
 }
 
 function randomScalar(randomBytes: (length: number) => Uint8Array): bigint {
@@ -52,7 +52,9 @@ export function startSpake2(code: string, randomBytes: (length: number) => Uint8
 
 export function finishSpake2(state: Spake2ClientState, messageB: Uint8Array): Uint8Array {
   if (messageB.length !== 32) throw new Error('invalid SPAKE2 message length')
+  if (equalBytes(messageB, state.messageA)) throw new Error('reflected SPAKE2 message')
   const pB = Point.fromBytes(messageB, false)
+  if (pB.equals(Point.ZERO)) throw new Error('invalid SPAKE2 identity message')
   // A computes h*x*(pB-w*N). The cofactor multiplication confines the result
   // to the prime-order subgroup, as required for edwards25519 by RFC 9382.
   const shared = pB.subtract(N.multiply(state.w)).multiply(state.x).multiply(COFACTOR)
@@ -73,32 +75,30 @@ export function startSpake2Agent(code: string, randomBytes: (length: number) => 
 
 export function finishSpake2Agent(state: Spake2ClientState, messageA: Uint8Array): Uint8Array {
   if (messageA.length !== 32) throw new Error('invalid SPAKE2 message length')
+  if (equalBytes(messageA, state.messageA)) throw new Error('reflected SPAKE2 message')
   const pA = Point.fromBytes(messageA, false)
+  if (pA.equals(Point.ZERO)) throw new Error('invalid SPAKE2 identity message')
   const shared = pA.subtract(M.multiply(state.w)).multiply(state.x).multiply(COFACTOR)
   if (shared.equals(Point.ZERO)) throw new Error('invalid SPAKE2 shared point')
   return shared.toBytes()
 }
 
-// SPAKE2 already binds K, but the pairing confirmations also need to bind the
-// JSON exchange metadata. Length prefixes prevent concatenation ambiguity.
-// This transcript is the implementable closest form of the shared spec's
-// "all start/finish fields in order": finish's confirm/sealed fields cannot
-// be included because they are derived from the transcript itself.
+// SHA-256 of uint64-little-endian length-prefixed fields in exactly this
+// order. This is the agent's concrete resolution of the circular transcript
+// definition in the original shared spec.
 export function pairingTranscript(
   messageA: Uint8Array,
+  clientName: string,
   messageB: Uint8Array,
-  shared: Uint8Array,
-  sessionId: string,
-  clientName: string
+  sessionId: string
 ): Uint8Array {
   const input = concatBytes(
     lengthPrefixed(utf8(CLIENT_IDENTITY)),
     lengthPrefixed(utf8(AGENT_IDENTITY)),
     lengthPrefixed(messageA),
+    lengthPrefixed(utf8(clientName)),
     lengthPrefixed(messageB),
-    lengthPrefixed(shared),
-    lengthPrefixed(utf8(sessionId)),
-    lengthPrefixed(utf8(clientName))
+    lengthPrefixed(utf8(sessionId))
   )
   return sha256(input)
 }

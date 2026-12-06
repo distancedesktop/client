@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -44,16 +45,28 @@ func scalarFromBE(b []byte) *edwards25519.Scalar {
 	return s
 }
 
-func scalarFromBig(v *big.Int) *edwards25519.Scalar {
+func scalarFromLE(v *big.Int) *edwards25519.Scalar {
 	be := v.FillBytes(make([]byte, 32))
-	return scalarFromBE(be)
+	le := make([]byte, 32)
+	for i := range be {
+		le[31-i] = be[i]
+	}
+	s, err := edwards25519.NewScalar().SetCanonicalBytes(le)
+	if err != nil {
+		panic(err)
+	}
+	return s
 }
 
 func passwordScalar(code string) *edwards25519.Scalar {
-	h := sha256.Sum256([]byte("distance-pair-v1 password" + code))
-	v := new(big.Int).SetBytes(h[:])
+	h := sha512.Sum512(append([]byte("distance-pair-v1-password\x00"), []byte(code)...))
+	le := make([]byte, len(h))
+	for i := range h {
+		le[len(h)-1-i] = h[i]
+	}
+	v := new(big.Int).SetBytes(le)
 	v.Mod(v, order)
-	return scalarFromBig(v)
+	return scalarFromLE(v)
 }
 
 func serlen(b []byte) []byte {
@@ -128,7 +141,7 @@ func main() {
 	session := "test-session-0001"
 	clientName := "Vector Client"
 	tt := []byte{}
-	for _, part := range [][]byte{[]byte("distance-client"), []byte("distance-agent"), pA, pB, K, []byte(session), []byte(clientName)} {
+	for _, part := range [][]byte{[]byte("distance-client"), []byte("distance-agent"), pA, []byte(clientName), pB, []byte(session)} {
 		tt = append(tt, serlen(part)...)
 	}
 	transcript := sha256.Sum256(tt)

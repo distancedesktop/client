@@ -43,11 +43,17 @@ messages for them.
 
 ## Pairing protocol notes and browser limits
 
-The implementation uses RFC 9382 SPAKE2 points for edwards25519, with the
-project-specific scalar and transcript encodings documented in
-`src/pairing/spake2.ts` and vectors in `testdata/pairing_vectors.json`.
-`testdata/spake2-reference` is the tiny Go/filippo.io-edwards25519 reference
-that generates them.
+The implementation uses RFC 9382 SPAKE2 points for edwards25519. Its concrete
+interoperability choices are the agent's final protocol deviations: the
+password scalar is SHA-512 of `distance-pair-v1-password`, a zero byte and the
+ASCII digits, interpreted little-endian and reduced modulo the group order;
+the transcript is the exact length-prefixed sequence documented in
+`src/pairing/spake2.ts`; sealed boxes are `nonce || ciphertext || tag`; and
+the compressed shared point is the HKDF input. `testdata/pairing_vectors.json`
+and the tiny Go/filippo.io-edwards25519 reference in
+`testdata/spake2-reference` pin these details. During authentication the
+client reads the current `spki_hash` from the agent's `/api/info` and verifies
+the paired agent identity's signature over that value.
 
 Two parts of the ideal pairing design cannot be implemented literally by a
 pure-browser client: `fetch` cannot disable certificate verification for the
@@ -55,7 +61,8 @@ first self-signed HTTPS pairing request, and WebTransport
 `serverCertificateHashes` pins the hash of the whole certificate rather than
 only its SPKI. The client therefore treats the pinned value received during
 pairing as the certificate hash expected by WebTransport. Pairing endpoints
-must additionally be reachable in a way the browser trusts (for development,
+must additionally be reachable in a way the browser trusts and permits under
+CORS (normally the agent's own embedded same-origin viewer; for development,
 a local trusted shim/proxy or a CA-trusted deployment) unless the runtime
 provides a native certificate-verification escape hatch.
 

@@ -17,6 +17,7 @@ export class AgentHttpError extends Error {
 
 export interface PairingEndpoints {
   post(path: string, body: unknown): Promise<unknown>
+  get(path: string): Promise<unknown>
 }
 
 export interface RandomSource {
@@ -94,7 +95,7 @@ export async function pairWithAgent(
   const messageB = b64urlDecode(startResponse.pake_msg_B)
   const shared = finishSpake2(started.state, messageB)
   const keys = pairKeys(shared)
-  const transcript = pairingTranscript(started.message, messageB, shared, startResponse.session_id, clientName)
+  const transcript = pairingTranscript(started.message, clientName, messageB, startResponse.session_id)
   const confirmA = hmac(sha256, keys.confirm, concatBytes(utf8('A'), transcript))
   const sealedA = await seal(keys.seal, concatBytes(identity.publicKey, utf8(clientName)), random)
 
@@ -134,17 +135,19 @@ export async function authenticateAgent(
   const challenge = await endpoints.post('/auth/v1/challenge', { device_id: identity.deviceId }) as {
     nonce?: unknown
     agent_sig?: unknown
-    // Extension needed for automatic rotation: the signed hash has to reach
-    // the client somehow. Older agents omit it, in which case the pinned hash
-    // from pairing is the only value that can be verified.
-    spki_hash?: unknown
   }
   if (typeof challenge.nonce !== 'string' || typeof challenge.agent_sig !== 'string') {
     throw new Error('agent returned a malformed auth challenge')
   }
   const nonce = b64urlDecode(challenge.nonce)
   if (nonce.length !== 32) throw new Error('agent auth nonce is malformed')
-  const spkiSha256 = typeof challenge.spki_hash === 'string' ? challenge.spki_hash.toLowerCase() : paired.spkiSha256
+
+  // Browsers cannot inspect the peer TLS certificate, so the agent exposes
+  // the current SPKI hash at /api/info. The Ed25519 challenge signature below
+  // is what authenticates that value against the paired agent identity.
+  const info = await endpoints.get('/api/info') as { spki_hash?: unknown }
+  if (typeof info.spki_hash !== 'string') throw new Error('agent returned a malformed certificate info response')
+  const spkiSha256 = info.spki_hash.toLowerCase()
   let spki: Uint8Array
   try {
     spki = hexToBytes(spkiSha256)
@@ -169,12 +172,33 @@ export async function authenticateAgent(
   return { ticket: response.ticket, spkiSha256 }
 }
 
+async function responseError(res: Response): Promise<string> {
+  let message = res.statusText || `HTTP ${res.status}`
+  try {
+    const parsed = await res.json() as { error?: unknown, message?: unknown }
+    if (typeof parsed.error === 'string') message = parsed.error
+    else if (typeof parsed.message === 'string') message = parsed.message
+  } catch { /* non-JSON error body */ }
+  return message
+}
+
 export class FetchPairingEndpoints implements PairingEndpoints {
   private baseUrl: string
 
   constructor(host: string, port: number) {
     const clean = host.replace(/^https?:\/\//, '').replace(/\/$/, '')
     this.baseUrl = `https://${clean}:${port}`
+  }
+
+  async get(path: string): Promise<unknown> {
+    let res: Response
+    try {
+      res = await fetch(`${this.baseUrl}${path}`, { credentials: 'omit', cache: 'no-store', headers: { 'accept': 'application/json' } })
+    } catch (err) {
+      throw new AgentHttpError(0, err instanceof Error ? err.message : 'agent endpoint is unreachable')
+    }
+    if (!res.ok) throw new AgentHttpError(res.status, await responseError(res))
+    return res.json()
   }
 
   async post(path: string, body: unknown): Promise<unknown> {
@@ -190,15 +214,7 @@ export class FetchPairingEndpoints implements PairingEndpoints {
     } catch (err) {
       throw new AgentHttpError(0, (err as Error).message || 'pairing endpoint is unreachable')
     }
-    if (!res.ok) {
-      let message = res.statusText || `HTTP ${res.status}`
-      try {
-        const parsed = await res.json() as { error?: unknown, message?: unknown }
-        if (typeof parsed.error === 'string') message = parsed.error
-        else if (typeof parsed.message === 'string') message = parsed.message
-      } catch { /* non-JSON error body */ }
-      throw new AgentHttpError(res.status, message)
-    }
+    if (!res.ok) throw new AgentHttpError(res.status, await responseError(res))
     return res.json()
   }
 }
