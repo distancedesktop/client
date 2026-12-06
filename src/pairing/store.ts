@@ -4,10 +4,11 @@ export interface PairedAgent {
   agentDeviceId: string
   // Raw ed25519 public keys and certificate pins are public data. They are
   // stored as base64url/hex; private identity keys never enter localStorage.
-  // The protocol calls the pin SPKI, but the browser consumes it as a whole-
-  // certificate hash (see the interop note in README).
+  // SPKI authenticates the agent in the pairing protocol; certificateSha256
+  // is the whole-certificate hash consumed by WebTransport.
   agentPublicKey: string
   spkiSha256: string
+  certificateSha256: string
   clientName: string
   pairedAt: number
   lastSeen?: number

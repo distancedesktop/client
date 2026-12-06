@@ -4,76 +4,142 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math/big"
 
-	"filippo.io/edwards25519"
+	fiedwards "filippo.io/edwards25519"
 )
 
-var order, _ = new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+var b64 = base64.RawURLEncoding
 
-func mustPoint(hexstring string) *edwards25519.Point {
-	b, err := hex.DecodeString(hexstring)
+var (
+	spakeM = mustPoint("d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf")
+	spakeN = mustPoint("d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab")
+)
+
+type vectorFile struct {
+	Description        string `json:"description"`
+	PasswordScalar     string `json:"password_scalar"`
+	TranscriptFormat   string `json:"transcript_format"`
+	SharedKeyFormat    string `json:"shared_key_format"`
+	SealedFormat       string `json:"sealed_format"`
+	Code               string `json:"code"`
+	ClientRandom       string `json:"client_random_hex"`
+	AgentRandom        string `json:"agent_random_hex"`
+	ClientIdentitySeed string `json:"client_identity_seed_hex"`
+	AgentIdentitySeed  string `json:"agent_identity_seed_hex"`
+	ClientName         string `json:"client_name"`
+	SessionID          string `json:"session_id"`
+	PakeMsgA           string `json:"pake_msg_A"`
+	PakeMsgB           string `json:"pake_msg_B"`
+	SharedKeyK         string `json:"shared_key_K"`
+	TranscriptSHA256   string `json:"transcript_sha256_hex"`
+	KConfirm           string `json:"k_confirm"`
+	KSeal              string `json:"k_seal"`
+	ClientNonce        string `json:"client_nonce_hex"`
+	AgentNonce         string `json:"agent_nonce_hex"`
+	ClientPubkey       string `json:"client_pubkey"`
+	AgentPubkey        string `json:"agent_pubkey"`
+	AgentSPKIHash      string `json:"agent_tls_cert_spki_sha256_hex"`
+	ConfirmA           string `json:"confirm_A"`
+	ConfirmB           string `json:"confirm_B"`
+	SealedClient       string `json:"sealed_client"`
+	SealedAgent        string `json:"sealed_agent"`
+}
+
+func mustPoint(hexstr string) *fiedwards.Point {
+	b, err := hex.DecodeString(hexstr)
 	if err != nil {
 		panic(err)
 	}
-	p, err := edwards25519.NewIdentityPoint().SetBytes(b)
+	p, err := new(fiedwards.Point).SetBytes(b)
 	if err != nil {
 		panic(err)
 	}
 	return p
 }
 
-func scalarFromBE(b []byte) *edwards25519.Scalar {
-	if len(b) != 32 {
-		panic("scalar length")
+func fixedBytes(n int, start byte) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = start + byte(i)
 	}
-	le := make([]byte, 32)
-	for i := range b {
-		le[31-i] = b[i]
-	}
-	s, err := edwards25519.NewScalar().SetCanonicalBytes(le)
-	if err != nil {
-		panic(err)
-	}
-	return s
-}
-
-func scalarFromLE(v *big.Int) *edwards25519.Scalar {
-	be := v.FillBytes(make([]byte, 32))
-	le := make([]byte, 32)
-	for i := range be {
-		le[31-i] = be[i]
-	}
-	s, err := edwards25519.NewScalar().SetCanonicalBytes(le)
-	if err != nil {
-		panic(err)
-	}
-	return s
-}
-
-func passwordScalar(code string) *edwards25519.Scalar {
-	h := sha512.Sum512(append([]byte("distance-pair-v1-password\x00"), []byte(code)...))
-	le := make([]byte, len(h))
-	for i := range h {
-		le[len(h)-1-i] = h[i]
-	}
-	v := new(big.Int).SetBytes(le)
-	v.Mod(v, order)
-	return scalarFromLE(v)
-}
-
-func serlen(b []byte) []byte {
-	out := make([]byte, 8+len(b))
-	binary.LittleEndian.PutUint64(out[:8], uint64(len(b)))
-	copy(out[8:], b)
 	return out
+}
+
+func passwordScalar(code string) *fiedwards.Scalar {
+	digest := sha512.Sum512([]byte("distance-pair-v1-password\x00" + code))
+	s, err := new(fiedwards.Scalar).SetUniformBytes(digest[:])
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+func spakeStart(code string, random64 []byte, agent bool) (*fiedwards.Scalar, *fiedwards.Scalar, []byte) {
+	if len(random64) != 64 {
+		panic("SPAKE2 randomness must be 64 bytes")
+	}
+	xy, err := new(fiedwards.Scalar).SetUniformBytes(random64)
+	if err != nil {
+		panic(err)
+	}
+	w := passwordScalar(code)
+	blinding := spakeM
+	if agent {
+		blinding = spakeN
+	}
+	base := new(fiedwards.Point).ScalarBaseMult(xy)
+	blind := new(fiedwards.Point).ScalarMult(w, blinding)
+	msg := new(fiedwards.Point).Add(base, blind).Bytes()
+	return w, xy, msg
+}
+
+func spakeFinish(xy, w *fiedwards.Scalar, selfMsg, peerMsg []byte, agent bool) []byte {
+	if bytes.Equal(selfMsg, peerMsg) {
+		panic("reflected SPAKE2 message")
+	}
+	peer, err := new(fiedwards.Point).SetBytes(peerMsg)
+	if err != nil {
+		panic(err)
+	}
+	unblinding := spakeN
+	if agent {
+		unblinding = spakeM
+	}
+	unblind := new(fiedwards.Point).ScalarMult(w, unblinding)
+	core := new(fiedwards.Point).Subtract(peer, unblind)
+	k := new(fiedwards.Point).ScalarMult(xy, core)
+	k = new(fiedwards.Point).MultByCofactor(k)
+	if k.Equal(fiedwards.NewIdentityPoint()) == 1 {
+		panic("identity SPAKE2 shared point")
+	}
+	return k.Bytes()
+}
+
+func lengthPrefixed(dst, b []byte) []byte {
+	var n [8]byte
+	binary.LittleEndian.PutUint64(n[:], uint64(len(b)))
+	dst = append(dst, n[:]...)
+	return append(dst, b...)
+}
+
+func transcript(pakeA []byte, clientName, sessionID string, pakeB []byte) [32]byte {
+	var buf []byte
+	buf = lengthPrefixed(buf, []byte("distance-client"))
+	buf = lengthPrefixed(buf, []byte("distance-agent"))
+	buf = lengthPrefixed(buf, pakeA)
+	buf = lengthPrefixed(buf, []byte(clientName))
+	buf = lengthPrefixed(buf, pakeB)
+	buf = lengthPrefixed(buf, []byte(sessionID))
+	return sha256.Sum256(buf)
 }
 
 func hkdfSHA256(ikm, salt, info []byte, length int) []byte {
@@ -93,13 +159,12 @@ func hkdfSHA256(ikm, salt, info []byte, length int) []byte {
 	return out[:length]
 }
 
-func hmacSHA256(key, msg []byte) []byte {
+func confirmMAC(key []byte, side string, transcript [32]byte) []byte {
 	h := hmac.New(sha256.New, key)
-	h.Write(msg)
+	h.Write([]byte(side))
+	h.Write(transcript[:])
 	return h.Sum(nil)
 }
-
-func hexb(b []byte) string { return hex.EncodeToString(b) }
 
 func seal(key, nonce, plaintext []byte) []byte {
 	block, err := aes.NewCipher(key)
@@ -110,77 +175,69 @@ func seal(key, nonce, plaintext []byte) []byte {
 	if err != nil {
 		panic(err)
 	}
-	return append(append([]byte{}, nonce...), gcm.Seal(nil, nonce, plaintext, nil)...)
-}
-
-func sealedExamples(key []byte, clientName string) ([]byte, []byte) {
-	clientPub := bytes.Repeat([]byte{0x11}, 32)
-	agentPub := bytes.Repeat([]byte{0x07}, 32)
-	spki := bytes.Repeat([]byte{0x09}, 32)
-	clientNonce := bytes.Repeat([]byte{0x01}, 12)
-	agentNonce := bytes.Repeat([]byte{0x04}, 12)
-	return seal(key, clientNonce, append(clientPub, []byte(clientName)...)),
-		seal(key, agentNonce, append(agentPub, spki...))
+	return append(append([]byte(nil), nonce...), gcm.Seal(nil, nonce, plaintext, nil)...)
 }
 
 func main() {
-	M := mustPoint("d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf")
-	N := mustPoint("d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab")
-	xb, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-	yb, _ := hex.DecodeString("00202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e")
-	x, y := scalarFromBE(xb), scalarFromBE(yb)
-	w := passwordScalar("482916")
-
-	pA := edwards25519.NewIdentityPoint().Add(edwards25519.NewGeneratorPoint().ScalarBaseMult(x), edwards25519.NewIdentityPoint().ScalarMult(w, M)).Bytes()
-	pB := edwards25519.NewIdentityPoint().Add(edwards25519.NewGeneratorPoint().ScalarBaseMult(y), edwards25519.NewIdentityPoint().ScalarMult(w, N)).Bytes()
-
-	pBpoint := mustPoint(hexb(pB))
-	unblindedB := edwards25519.NewIdentityPoint().Subtract(pBpoint, edwards25519.NewIdentityPoint().ScalarMult(w, N))
-	K := edwards25519.NewIdentityPoint().MultByCofactor(edwards25519.NewIdentityPoint().ScalarMult(x, unblindedB)).Bytes()
-
-	session := "test-session-0001"
+	clientRandom := fixedBytes(64, 0x10)
+	agentRandom := fixedBytes(64, 0x70)
+	clientSeed := fixedBytes(32, 0x20)
+	agentSeed := fixedBytes(32, 0x40)
+	clientNonce := fixedBytes(12, 0xa0)
+	agentNonce := fixedBytes(12, 0xb0)
+	spki := fixedBytes(32, 0xc0)
+	clientPub := ed25519.NewKeyFromSeed(clientSeed).Public().(ed25519.PublicKey)
+	agentPub := ed25519.NewKeyFromSeed(agentSeed).Public().(ed25519.PublicKey)
+	code := "123456"
 	clientName := "Vector Client"
-	tt := []byte{}
-	for _, part := range [][]byte{[]byte("distance-client"), []byte("distance-agent"), pA, []byte(clientName), pB, []byte(session)} {
-		tt = append(tt, serlen(part)...)
-	}
-	transcript := sha256.Sum256(tt)
-	confirmKey := hkdfSHA256(K, []byte("distance-pair-v1"), []byte("confirm"), 32)
-	sealKey := hkdfSHA256(K, []byte("distance-pair-v1"), []byte("seal"), 32)
-	confirmA := hmacSHA256(confirmKey, append([]byte("A"), transcript[:]...))
-	confirmB := hmacSHA256(confirmKey, append([]byte("B"), transcript[:]...))
+	sessionID := "AAECAwQFBgcICQoLDA0ODw"
 
-	wbe := make([]byte, 32)
-	// Scalar.Bytes is little-endian; reverse for the vector's big-endian scalar.
-	wle := w.Bytes()
-	for i := range wle {
-		wbe[31-i] = wle[i]
+	clientW, clientX, msgA := spakeStart(code, clientRandom, false)
+	agentW, agentY, msgB := spakeStart(code, agentRandom, true)
+	sharedClient := spakeFinish(clientX, clientW, msgA, msgB, false)
+	sharedAgent := spakeFinish(agentY, agentW, msgB, msgA, true)
+	if !bytes.Equal(sharedClient, sharedAgent) {
+		panic("vector sides disagree")
 	}
-	sealedA, sealedB := sealedExamples(sealKey, clientName)
-	out := map[string]string{
-		"format":             "distance-pairing-vector-v1-deviation",
-		"code":               "482916",
-		"x_scalar_be":        hexb(xb),
-		"y_scalar_be":        hexb(yb),
-		"password_scalar_be": hexb(wbe),
-		"pake_msg_A":         hexb(pA),
-		"pake_msg_B":         hexb(pB),
-		"K":                  hexb(K),
-		"session_id":         session,
-		"client_name":        clientName,
-		"transcript_sha256":  hexb(transcript[:]),
-		"k_confirm":          hexb(confirmKey),
-		"k_seal":             hexb(sealKey),
-		"confirm_A":          hexb(confirmA),
-		"confirm_B":          hexb(confirmB),
-		"client_pubkey":      hexb(bytes.Repeat([]byte{0x11}, 32)),
-		"client_nonce":       hexb(bytes.Repeat([]byte{0x01}, 12)),
-		"sealed_A":           hexb(sealedA),
-		"agent_pubkey":       hexb(bytes.Repeat([]byte{0x07}, 32)),
-		"agent_spki":         hexb(bytes.Repeat([]byte{0x09}, 32)),
-		"agent_nonce":        hexb(bytes.Repeat([]byte{0x04}, 12)),
-		"sealed_B":           hexb(sealedB),
+
+	kConfirm := hkdfSHA256(sharedClient, []byte("distance-pair-v1"), []byte("confirm"), 32)
+	kSeal := hkdfSHA256(sharedClient, []byte("distance-pair-v1"), []byte("seal"), 32)
+	tr := transcript(msgA, clientName, sessionID, msgB)
+	clientPlaintext := append(append([]byte(nil), clientPub...), []byte(clientName)...)
+	agentPlaintext := append(append([]byte(nil), agentPub...), spki...)
+
+	out := vectorFile{
+		Description:        "distance-pair-v1 SPAKE2-edwards25519 interop vector",
+		PasswordScalar:     "w = ed25519 scalar from SHA-512(\"distance-pair-v1-password\\0\" || ASCII code), interpreted little-endian and reduced modulo the group order",
+		TranscriptFormat:   "SHA-256 of uint64-le length-prefixed fields: distance-client, distance-agent, pake_msg_A, client_name, pake_msg_B, session_id",
+		SharedKeyFormat:    "compressed edwards25519 shared point K after cofactor multiplication, used directly as HKDF input",
+		SealedFormat:       "base64url(nonce || AES-256-GCM ciphertext || tag), nonce 12 bytes",
+		Code:               code,
+		ClientRandom:       hex.EncodeToString(clientRandom),
+		AgentRandom:        hex.EncodeToString(agentRandom),
+		ClientIdentitySeed: hex.EncodeToString(clientSeed),
+		AgentIdentitySeed:  hex.EncodeToString(agentSeed),
+		ClientName:         clientName,
+		SessionID:          sessionID,
+		PakeMsgA:           b64.EncodeToString(msgA),
+		PakeMsgB:           b64.EncodeToString(msgB),
+		SharedKeyK:         b64.EncodeToString(sharedClient),
+		TranscriptSHA256:   hex.EncodeToString(tr[:]),
+		KConfirm:           b64.EncodeToString(kConfirm),
+		KSeal:              b64.EncodeToString(kSeal),
+		ClientNonce:        hex.EncodeToString(clientNonce),
+		AgentNonce:         hex.EncodeToString(agentNonce),
+		ClientPubkey:       b64.EncodeToString(clientPub),
+		AgentPubkey:        b64.EncodeToString(agentPub),
+		AgentSPKIHash:      hex.EncodeToString(spki),
+		ConfirmA:           b64.EncodeToString(confirmMAC(kConfirm, "A", tr)),
+		ConfirmB:           b64.EncodeToString(confirmMAC(kConfirm, "B", tr)),
+		SealedClient:       b64.EncodeToString(seal(kSeal, clientNonce, clientPlaintext)),
+		SealedAgent:        b64.EncodeToString(seal(kSeal, agentNonce, agentPlaintext)),
 	}
-	j, _ := json.MarshalIndent(out, "", "  ")
+	j, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		panic(err)
+	}
 	fmt.Println(string(j))
 }

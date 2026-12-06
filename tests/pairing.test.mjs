@@ -52,26 +52,27 @@ async function aesOpen(key, sealed) {
   return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.slice(0, 12) }, cryptoKey, sealed.slice(12)))
 }
 
-test('SPAKE2 and confirmations match the independently generated shared vector', async () => {
-  const started = startSpake2(vector.code, fixedRandom([vector.x_scalar_be]).bytes)
-  assert.equal(bytesToHex(started.message), vector.pake_msg_A)
-  const shared = finishSpake2(started.state, hexToBytes(vector.pake_msg_B))
-  assert.equal(bytesToHex(shared), vector.K)
+test('SPAKE2 and confirmations match the agent interop vector', async () => {
+  const started = startSpake2(vector.code, fixedRandom([vector.client_random_hex]).bytes)
+  assert.equal(b64urlEncode(started.message), vector.pake_msg_A)
+  const messageB = b64urlDecode(vector.pake_msg_B)
+  const shared = finishSpake2(started.state, messageB)
+  assert.equal(b64urlEncode(shared), vector.shared_key_K)
 
-  const transcript = pairingTranscript(started.message, vector.client_name, hexToBytes(vector.pake_msg_B), vector.session_id)
-  assert.equal(bytesToHex(transcript), vector.transcript_sha256)
+  const transcript = pairingTranscript(started.message, vector.client_name, messageB, vector.session_id)
+  assert.equal(bytesToHex(transcript), vector.transcript_sha256_hex)
   const keys = pairKeys(shared)
-  assert.equal(bytesToHex(keys.confirm), vector.k_confirm)
-  assert.equal(bytesToHex(keys.seal), vector.k_seal)
-  assert.equal(bytesToHex(hmac(sha256, keys.confirm, concatBytes(utf8('A'), transcript))), vector.confirm_A)
-  assert.equal(bytesToHex(hmac(sha256, keys.confirm, concatBytes(utf8('B'), transcript))), vector.confirm_B)
+  assert.equal(b64urlEncode(keys.confirm), vector.k_confirm)
+  assert.equal(b64urlEncode(keys.seal), vector.k_seal)
+  assert.equal(b64urlEncode(hmac(sha256, keys.confirm, concatBytes(utf8('A'), transcript))), vector.confirm_A)
+  assert.equal(b64urlEncode(hmac(sha256, keys.confirm, concatBytes(utf8('B'), transcript))), vector.confirm_B)
 
-  const clientPlain = concatBytes(hexToBytes(vector.client_pubkey), utf8(vector.client_name))
-  const sealedA = await aesSeal(keys.seal, clientPlain, hexToBytes(vector.client_nonce))
-  assert.equal(bytesToHex(sealedA), vector.sealed_A)
-  const agentPlain = concatBytes(hexToBytes(vector.agent_pubkey), hexToBytes(vector.agent_spki))
-  const sealedB = await aesSeal(keys.seal, agentPlain, hexToBytes(vector.agent_nonce))
-  assert.equal(bytesToHex(sealedB), vector.sealed_B)
+  const clientPlain = concatBytes(b64urlDecode(vector.client_pubkey), utf8(vector.client_name))
+  const sealedA = await aesSeal(keys.seal, clientPlain, hexToBytes(vector.client_nonce_hex))
+  assert.equal(b64urlEncode(sealedA), vector.sealed_client)
+  const agentPlain = concatBytes(b64urlDecode(vector.agent_pubkey), hexToBytes(vector.agent_tls_cert_spki_sha256_hex))
+  const sealedB = await aesSeal(keys.seal, agentPlain, hexToBytes(vector.agent_nonce_hex))
+  assert.equal(b64urlEncode(sealedB), vector.sealed_agent)
 
   assert.throws(() => finishSpake2(started.state, started.message), /reflected SPAKE2 message/)
   const identityPoint = concatBytes(new Uint8Array([1]), new Uint8Array(31))
@@ -79,7 +80,7 @@ test('SPAKE2 and confirmations match the independently generated shared vector',
 })
 
 class MockPairingAgent {
-  constructor({ code = '482916', agentSecret = new Uint8Array(32).fill(7), spki = new Uint8Array(32).fill(9) } = {}) {
+  constructor({ code = vector.code, agentSecret = new Uint8Array(32).fill(7), spki = new Uint8Array(32).fill(9) } = {}) {
     this.code = code
     this.agentSecret = agentSecret
     this.agentPublic = ed25519.getPublicKey(agentSecret)
@@ -90,7 +91,7 @@ class MockPairingAgent {
   }
 
   async get(path) {
-    if (path === '/api/info') return { spki_hash: bytesToHex(this.spki) }
+    if (path === '/api/info') return { spki_hash: bytesToHex(this.spki), fingerprint: bytesToHex(new Uint8Array(32).fill(8)) }
     throw new AgentHttpError(404, 'not found')
   }
 
@@ -104,7 +105,7 @@ class MockPairingAgent {
   }
 
   pairStart(body) {
-    const started = startSpake2Agent(this.code, fixedRandom([vector.y_scalar_be]).bytes)
+    const started = startSpake2Agent(this.code, fixedRandom([vector.agent_random_hex]).bytes)
     this.session = {
       state: started.state,
       messageA: b64urlDecode(body.pake_msg_A),
@@ -155,19 +156,20 @@ async function testIdentity() {
 test('mocked agent pairing succeeds and returns the agent key and pinned hash', async () => {
   const identity = await testIdentity()
   const agent = new MockPairingAgent()
-  const random = fixedRandom([vector.x_scalar_be, '010101010101010101010101'])
-  const result = await pairWithAgent(agent, identity, '482916', vector.client_name, random)
+  const random = fixedRandom([vector.client_random_hex, vector.client_nonce_hex])
+  const result = await pairWithAgent(agent, identity, vector.code, vector.client_name, random)
   assert.equal(result.pairing.agentPublicKey, b64urlEncode(agent.agentPublic))
   assert.equal(result.pairing.spkiSha256, bytesToHex(agent.spki))
+  assert.equal(result.pairing.certificateSha256, bytesToHex(new Uint8Array(32).fill(8)))
   assert.equal(result.pairing.clientName, vector.client_name)
   assert.deepEqual(agent.requests.map(r => r.path), ['/pair/v1/start', '/pair/v1/finish'])
-  assert.equal(JSON.stringify(agent.requests).includes('482916'), false, 'the code never travels over the wire')
+  assert.equal(JSON.stringify(agent.requests).includes(vector.code), false, 'the code never travels over the wire')
 })
 
 test('wrong pairing code fails confirmation without exposing a distinct error', async () => {
   const identity = await testIdentity()
-  const agent = new MockPairingAgent({ code: '482916' })
-  const random = fixedRandom([vector.x_scalar_be, '010101010101010101010101'])
+  const agent = new MockPairingAgent({ code: vector.code })
+  const random = fixedRandom([vector.client_random_hex, vector.client_nonce_hex])
   await assert.rejects(
       pairWithAgent(agent, identity, '000000', vector.client_name, random),
       err => err.status === 403 && err.message === 'pairing confirmation failed'
@@ -184,6 +186,7 @@ test('reconnect authenticates with stored keys and receives a ticket without any
     agentDeviceId: 'unused',
     agentPublicKey: b64urlEncode(agent.agentPublic),
     spkiSha256: bytesToHex(agent.spki),
+    certificateSha256: bytesToHex(new Uint8Array(32).fill(8)),
     clientName: vector.client_name,
     pairedAt: Date.now()
   }
@@ -192,6 +195,7 @@ test('reconnect authenticates with stored keys and receives a ticket without any
   assert.equal(first.ticket, 'ticket-1')
   assert.equal(second.ticket, 'ticket-2')
   assert.equal(first.spkiSha256, bytesToHex(agent.spki))
+  assert.equal(first.certificateSha256, bytesToHex(new Uint8Array(32).fill(8)))
   assert.deepEqual(agent.requests.map(r => r.path), [
     '/auth/v1/challenge', '/auth/v1/response',
     '/auth/v1/challenge', '/auth/v1/response'

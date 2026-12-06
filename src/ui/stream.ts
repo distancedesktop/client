@@ -542,7 +542,7 @@ export class StreamPanel {
       const result = await pairWithAgent(this.agentEndpoints(), this.identity, code, defaultClientName())
       this.paired = result.pairing
       this.pairingStore.set(this.config.id, result.pairing)
-      this.pinCertificate(result.pairing.spkiSha256)
+      this.pinCertificate(result.pairing.certificateSha256)
       this.pairingDraft = ''
       this.pairingBusy = false
       this.gate = 'enter'
@@ -576,10 +576,10 @@ export class StreamPanel {
     return new FetchPairingEndpoints(this.config.host, this.config.authPort ?? DEFAULT_AUTH_PORT)
   }
 
-  private pinCertificate(spkiSha256: string): void {
-    const result = appendFingerprint(this.config.id, spkiSha256)
+  private pinCertificate(certificateSha256: string): void {
+    const result = appendFingerprint(this.config.id, certificateSha256)
     if (result.changed) this.config.fingerprints = result.fingerprints
-    else if (!this.config.fingerprints.includes(spkiSha256)) this.config.fingerprints = [spkiSha256, ...this.config.fingerprints]
+    else if (!this.config.fingerprints.includes(certificateSha256)) this.config.fingerprints = [certificateSha256, ...this.config.fingerprints]
   }
 
   private onFirstFrame(): void {
@@ -886,10 +886,10 @@ export class StreamPanel {
     try {
       this.identity ??= await loadIdentity()
       const auth = await authenticateAgent(this.agentEndpoints(), this.identity, this.paired)
-      if (auth.spkiSha256 !== this.paired.spkiSha256) {
-        this.paired = { ...this.paired, spkiSha256: auth.spkiSha256 }
-        this.pinCertificate(auth.spkiSha256)
+      if (auth.spkiSha256 !== this.paired.spkiSha256 || auth.certificateSha256 !== this.paired.certificateSha256) {
+        this.paired = { ...this.paired, spkiSha256: auth.spkiSha256, certificateSha256: auth.certificateSha256 }
       }
+      this.pinCertificate(auth.certificateSha256)
       this.paired.lastSeen = Date.now()
       this.pairingStore.set(this.config.id, this.paired)
       this.sessionTicket = auth.ticket
@@ -970,7 +970,7 @@ export class StreamPanel {
     if (this.config.trustedCert) return []
     const configured = this.config.fingerprints.filter(isValidFingerprint)
     if (configured.length) return configured
-    return this.paired && isValidFingerprint(this.paired.spkiSha256) ? [this.paired.spkiSha256] : []
+    return this.paired && isValidFingerprint(this.paired.certificateSha256) ? [this.paired.certificateSha256] : []
   }
 
   // Idempotent: `wt.closed` rejecting and the failed `connect()` await both

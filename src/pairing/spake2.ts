@@ -1,7 +1,7 @@
 import { ed25519 } from '@noble/curves/ed25519'
 import { sha256 } from '@noble/hashes/sha256'
 import { sha512 } from '@noble/hashes/sha512'
-import { bytesToBigIntBE, bytesToBigIntLE, concatBytes, equalBytes, lengthPrefixed, utf8 } from './encoding'
+import { bytesToBigIntLE, concatBytes, equalBytes, lengthPrefixed, utf8 } from './encoding'
 
 const Point = ed25519.Point
 const ORDER = ed25519.CURVE.n
@@ -24,11 +24,9 @@ export function passwordScalar(code: string): bigint {
 }
 
 function randomScalar(randomBytes: (length: number) => Uint8Array): bigint {
-  // Rejection sampling keeps x uniform in [0,n).
-  while (true) {
-    const candidate = bytesToBigIntBE(randomBytes(32))
-    if (candidate < ORDER) return candidate
-  }
+  // Interop with the agent uses a 64-byte little-endian uniform scalar, the
+  // same wide reduction as filippo.io/edwards25519 SetUniformBytes.
+  return bytesToBigIntLE(randomBytes(64)) % ORDER
 }
 
 export interface Spake2Start {

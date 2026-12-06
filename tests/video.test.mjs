@@ -414,13 +414,14 @@ const agentSecret = new Uint8Array(32).fill(7)
 const agentPublic = ed25519.getPublicKey(agentSecret)
 const pairedSpkiBytes = hexToBytes('aa'.repeat(32))
 const pairedSpkiHex = 'aa'.repeat(32)
+const pairedCertHex = 'bb'.repeat(32)
 
 function authEndpoints(ticketPrefix = 'ticket') {
   const state = { calls: [], tickets: 0, nonce: new Uint8Array(32) }
   return {
     state,
     async get(path) {
-      if (path === '/api/info') return { spki_hash: pairedSpkiHex }
+      if (path === '/api/info') return { spki_hash: pairedSpkiHex, fingerprint: pairedCertHex }
       throw new Error(`unexpected endpoint ${path}`)
     },
     async post(path, body) {
@@ -449,12 +450,13 @@ function gatedPanel(connect, endpoints = authEndpoints(), { paired = true } = {}
       agentDeviceId: 'agent-device',
       agentPublicKey: b64urlEncode(agentPublic),
       spkiSha256: pairedSpkiHex,
+      certificateSha256: pairedCertHex,
       clientName: 'Test client',
       pairedAt: Date.now()
     })
   }
   Object.assign(panel, {
-    config: { id: 'c', name: 'Desk', host: 'desk.local', port: 52020, fingerprints: [pairedSpkiHex] },
+    config: { id: 'c', name: 'Desk', host: 'desk.local', port: 52020, fingerprints: [pairedCertHex] },
     cbs: { onStatusChange: status => statuses.push(status), onError() {}, onOutcome() {}, onConfigChange() {} },
     transport: { connect, close() {}, listDisplays() {} },
     decoder: { reset() {} },
@@ -485,7 +487,7 @@ function gatedPanel(connect, endpoints = authEndpoints(), { paired = true } = {}
 }
 
 const tick = async () => {
-  for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve))
+  for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve))
 }
 
 test('pairing gate: an unpaired host prompts before any network connect', async () => {
@@ -550,7 +552,7 @@ test('ticket connect: first failure is not a pairing prompt; reconnects authenti
     assert.equal(new URL(urls.at(-1)).searchParams.get('ticket'), `ticket-${endpoints.state.tickets}`)
     assert.ok(endpoints.state.tickets >= 2, 'each reconnect gets a fresh single-use ticket')
     assert.ok(!statuses.includes('pairing'), 'reconnects never ask for the pairing code again')
-    assert.equal(JSON.stringify(endpoints.state.calls).includes('482916'), false)
+    assert.equal(JSON.stringify(endpoints.state.calls).includes('123456'), false)
   } finally {
     console.debug = previousDebug
     if (previousWindow === undefined) delete globalThis.window
