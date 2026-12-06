@@ -67,6 +67,7 @@ export class Home {
       ]),
       this.palette.list
     ])
+    this.search.addEventListener('focus', () => this.syncSearch())
     this.search.addEventListener('input', () => this.syncSearch())
     this.search.addEventListener('blur', () => this.closeSearch())
     this.search.addEventListener('keydown', (e) => {
