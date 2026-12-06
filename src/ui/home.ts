@@ -57,6 +57,7 @@ export class Home {
       this.closeSearch()
       cmd.run()
     }, true)
+    this.palette.setEnabled(false)
     this.searchBox = el('div', { class: 'search' }, [
       el('div', { class: 'bar' }, [
         icon('search'),
@@ -126,6 +127,7 @@ export class Home {
     this.searchBox.dataset.open = String(open)
     this.root.querySelector('.home')?.toggleAttribute('data-searching', open)
     this.search.setAttribute('aria-expanded', String(open))
+    this.palette.setEnabled(open)
     if (open) this.palette.render()
   }
 
@@ -134,6 +136,7 @@ export class Home {
     this.searchBox.dataset.open = 'false'
     this.root.querySelector('.home')?.removeAttribute('data-searching')
     this.search.setAttribute('aria-expanded', 'false')
+    this.palette.setEnabled(false)
   }
 
   private commands(): Command[] {

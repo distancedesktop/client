@@ -50,6 +50,7 @@ export class Palette {
   private shown: Command[] = []
   private rows: HTMLElement[] = []
   private sel = 0
+  private enabled = true
 
   constructor(input: HTMLInputElement, source: () => Command[], onRun: (cmd: Command) => void, footer = false) {
     this.input = input
@@ -68,6 +69,10 @@ export class Palette {
 
   get count(): number {
     return this.shown.length
+  }
+
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled
   }
 
   render(resetSelection = true): void {
@@ -132,7 +137,7 @@ export class Palette {
   }
 
   private onKey(e: KeyboardEvent): void {
-    if (e.isComposing) return
+    if (!this.enabled || e.isComposing) return
     const n = this.shown.length
     let next = -1
     if (e.key === 'ArrowDown') next = n ? (this.sel + 1) % n : -1
