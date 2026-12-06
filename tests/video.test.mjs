@@ -498,7 +498,7 @@ test('pairing gate: an unpaired host prompts before any network connect', async 
   assert.equal(urls.length, 0)
 })
 
-test('pairing gate: auth 401 deletes the stored pairing and shows Pair again', async () => {
+test('pairing gate: auth 401 keeps the stored pairing and shows Pair again', async () => {
   const endpoints = {
     state: { calls: [] },
     async post(path) {
@@ -512,9 +512,30 @@ test('pairing gate: auth 401 deletes the stored pairing and shows Pair again', a
   await panel.connect()
   assert.equal(statuses.at(-1), 'pairing')
   assert.equal(panel.gate, 'again')
-  assert.equal(panel.paired, undefined)
-  assert.equal(panel.pairingStore.get('c'), undefined)
+  assert.notEqual(panel.paired, undefined)
+  assert.notEqual(panel.pairingStore.get('c'), undefined)
   assert.deepEqual(endpoints.state.calls, ['/auth/v1/challenge'])
+})
+
+test('pairing gate: a different paired agent shows Pair again without erasing the saved pairing', async () => {
+  const endpoints = authEndpoints()
+  const replacementSecret = new Uint8Array(32).fill(8)
+  const post = endpoints.post
+  endpoints.post = async (path, body) => {
+    if (path !== '/auth/v1/challenge') return post(path, body)
+    endpoints.state.calls.push({ path, body: structuredClone(body) })
+    endpoints.state.nonce = new Uint8Array(32).fill(9)
+    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), endpoints.state.nonce, pairedSpkiBytes), replacementSecret)
+    return { nonce: b64urlEncode(endpoints.state.nonce), agent_sig: b64urlEncode(sig) }
+  }
+  const { panel, statuses } = gatedPanel(async () => {
+    throw new Error('transport must not be attempted')
+  }, endpoints)
+  await panel.connect()
+  assert.equal(statuses.at(-1), 'pairing')
+  assert.equal(panel.gate, 'again')
+  assert.match(panel.lastError, /does not match/)
+  assert.notEqual(panel.pairingStore.get('c'), undefined)
 })
 
 test('ticket connect: first failure is not a pairing prompt; reconnects authenticate fresh tickets without a code', async () => {

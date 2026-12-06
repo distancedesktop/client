@@ -5,7 +5,7 @@ import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
 import { appendFingerprint, thumbnails } from '../store'
 import { loadIdentity, type IdentityKeyMaterial } from '../pairing/identity'
-import { AgentHttpError, FetchPairingEndpoints, authenticateAgent, defaultClientName, pairWithAgent } from '../pairing/protocol'
+import { AgentAuthenticationError, AgentHttpError, FetchPairingEndpoints, authenticateAgent, defaultClientName, pairWithAgent } from '../pairing/protocol'
 import { LocalStoragePairingStore, type PairedAgent } from '../pairing/store'
 import { bitrateBps, loadSettings, type Settings, type StatsMode } from '../settings'
 import { StatsOverlay } from './stats'
@@ -923,11 +923,17 @@ export class StreamPanel {
       this.sessionTicket = ''
       if (this.destroyed) return
       if (e instanceof AgentHttpError && e.status === 401) {
-        this.pairingStore.delete(this.config.id)
-        this.paired = undefined
         this.transport.close()
         this.lastError = 'This device is unknown or was unpaired on the agent.'
         this.cbs.onError('Pair again: this device is unknown or was unpaired on the agent')
+        this.cbs.onOutcome?.(false)
+        this.askPairing('again')
+        return
+      }
+      if (e instanceof AgentAuthenticationError) {
+        this.transport.close()
+        this.lastError = 'This agent does not match the saved pairing.'
+        this.cbs.onError('Pair again: this agent does not match the saved pairing')
         this.cbs.onOutcome?.(false)
         this.askPairing('again')
         return

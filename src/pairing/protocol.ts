@@ -15,6 +15,8 @@ export class AgentHttpError extends Error {
   }
 }
 
+export class AgentAuthenticationError extends Error {}
+
 export interface PairingEndpoints {
   post(path: string, body: unknown): Promise<unknown>
   get(path: string): Promise<unknown>
@@ -154,9 +156,13 @@ export async function authenticateAgent(
 
   const signed = concatBytes(AUTH_CONTEXT, nonce, spki)
   const agentPublicKey = b64urlDecode(paired.agentPublicKey)
-  if (!ed25519.verify(b64urlDecode(challenge.agent_sig), signed, agentPublicKey)) {
-    throw new Error('agent authentication failed')
+  let agentValid = false
+  try {
+    agentValid = ed25519.verify(b64urlDecode(challenge.agent_sig), signed, agentPublicKey)
+  } catch {
+    agentValid = false
   }
+  if (!agentValid) throw new AgentAuthenticationError('agent authentication failed')
   const clientSig = await signIdentity(identity, signed)
   const response = await endpoints.post('/auth/v1/response', {
     device_id: identity.deviceId,
