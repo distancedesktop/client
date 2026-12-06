@@ -1049,7 +1049,9 @@ export class StreamPanel {
         this.starting = false
         this.switching = false
         this.halt = { title: 'Couldn\u2019t start the stream', detail: message, resume: true }
-        this.render()
+        // A rejected restart leaves the session connected rather than streaming;
+        // otherwise Resume is suppressed by maybeStart's connected-status check.
+        this.setStatus('connected')
       } else {
         toast(`Agent: ${message}`, 'err')
       }
