@@ -132,7 +132,12 @@ function bytesCopy(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 function rewriteWebTransportURL(rawURL: string, host?: string, port?: number): string {
   if (!host && !port) return rawURL
   const url = new URL(rawURL)
-  if (host) url.hostname = host.replace(/^\[|\]$/g, '')
+  if (host) {
+    // WHATWG URL serializes and accepts IPv6 hosts only in brackets. Setting an
+    // unbracketed IPv6 literal is ignored rather than throwing, which would
+    // silently leave the agent-advertised address in place.
+    url.hostname = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  }
   if (port) url.port = String(port)
   return url.toString()
 }
