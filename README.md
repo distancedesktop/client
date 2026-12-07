@@ -69,10 +69,11 @@ first self-signed HTTPS pairing request, and WebTransport
 only its SPKI. The client therefore keeps the protocol SPKI hash and the
 browser-consumed certificate hash as distinct values. Pairing and plaintext
 fingerprint endpoints must additionally be reachable in a way the browser
-trusts and permits under CORS (normally the agent's own embedded same-origin
-viewer; for development, a local trusted shim/proxy or a CA-trusted deployment)
-unless the runtime
-provides a native certificate-verification escape hatch.
+trusts and permits. The plaintext recovery listener is always a different
+origin from the agent's HTTPS web endpoint, and is mixed content from an HTTPS
+page, so a stock browser cannot read it directly. For development, use a local
+trusted shim/proxy or a CA-trusted deployment unless the runtime provides a
+native certificate-verification escape hatch.
 
 ## Protocol
 
