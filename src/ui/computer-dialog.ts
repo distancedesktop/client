@@ -1,6 +1,6 @@
 import type { ConnectionConfig } from '../types'
 import { el } from '../util'
-import { loadConnections, splitHostPort, DEFAULT_PORT, DEFAULT_AUTH_PORT } from '../store'
+import { loadConnections, splitHostPort, DEFAULT_PORT, DEFAULT_AUTH_PORT, DEFAULT_SECURE_AUTH_PORT } from '../store'
 import { closeDialog, uid } from './controls'
 
 export interface ComputerDialogCallbacks {
@@ -64,7 +64,14 @@ export class ComputerDialog {
     name.value = conn?.name ?? ''
     host.value = conn?.host ?? prefill?.host ?? ''
     port.value = String(conn?.port ?? prefill?.port ?? DEFAULT_PORT)
-    authPort.value = String(conn?.authPort ?? DEFAULT_AUTH_PORT)
+    const defaultAuthPort = () => caRadio.checked ? DEFAULT_SECURE_AUTH_PORT : DEFAULT_AUTH_PORT
+    authPort.value = String(conn?.authPort ?? defaultAuthPort())
+
+    const syncAuthPortDefault = (previous: number) => {
+      if (!conn?.authPort && Number(authPort.value) === previous) authPort.value = String(defaultAuthPort())
+    }
+    pinRadio.addEventListener('change', () => syncAuthPortDefault(DEFAULT_SECURE_AUTH_PORT))
+    caRadio.addEventListener('change', () => syncAuthPortDefault(DEFAULT_AUTH_PORT))
 
     // Pasting "host:port" into the address splits it.
     const syncNamePlaceholder = () => { name.placeholder = host.value.trim() || 'Optional' }
@@ -118,11 +125,11 @@ export class ComputerDialog {
         el('div', { class: 'pair' }, [host, el('span', { text: ':', 'aria-hidden': 'true' }), port]),
         hostError
       ]),
-      el('div', { class: 'f' }, [el('label', { for: authPort.id, text: 'HTTPS pairing port' }), authPort, authError]),
+      el('div', { class: 'f' }, [el('label', { for: authPort.id, text: 'API / WebSocket port' }), authPort, authError]),
       el('fieldset', { class: 'f' }, [
         el('legend', { text: 'Certificate' }),
         segmented,
-        el('p', { class: 'hint', text: 'Pairing pin is for the agent’s self-signed certificate. Trusted CA is for a reverse proxy or CA-signed certificate the browser already trusts.' })
+        el('p', { class: 'hint', text: 'Pairing pin uses the agent’s plaintext API port with pairing-key session encryption. Trusted CA uses HTTPS/WSS for a reverse proxy or CA-signed certificate the browser already trusts.' })
       ]),
       el('p', { class: 'hint', text: 'On the first connect Distance asks for the six-digit code shown by distance-agent pair. No token or certificate fingerprint is needed.' }),
       actions
@@ -133,13 +140,14 @@ export class ComputerDialog {
       splitHost()
       const hostValue = host.value.trim()
       const portValue = port.value.trim() === '' ? DEFAULT_PORT : Number(port.value.trim())
-      const authPortValue = authPort.value.trim() === '' ? DEFAULT_AUTH_PORT : Number(authPort.value.trim())
       const trustedCert = caRadio.checked
+      const modeAuthDefault = trustedCert ? DEFAULT_SECURE_AUTH_PORT : DEFAULT_AUTH_PORT
+      const authPortValue = authPort.value.trim() === '' ? modeAuthDefault : Number(authPort.value.trim())
 
       const errors: Array<[HTMLElement, HTMLElement, string]> = []
       if (!hostValue) errors.push([host, hostError, 'Required'])
       else if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) errors.push([port, hostError, 'WebTransport port must be 1–65535'])
-      if (!Number.isInteger(authPortValue) || authPortValue < 1 || authPortValue > 65535) errors.push([authPort, authError, 'HTTPS port must be 1–65535'])
+      if (!Number.isInteger(authPortValue) || authPortValue < 1 || authPortValue > 65535) errors.push([authPort, authError, 'API port must be 1–65535'])
       for (const [ctl, out, msg] of errors) setError(ctl, out, msg)
       if (errors.length) {
         errors[0][0].focus()
@@ -153,7 +161,7 @@ export class ComputerDialog {
         host: hostValue,
         port: portValue,
         fingerprints: trustedCert || stored?.trustedCert ? [] : stored?.fingerprints ?? [],
-        authPort: authPortValue === DEFAULT_AUTH_PORT ? undefined : authPortValue,
+        authPort: authPortValue === modeAuthDefault ? undefined : authPortValue,
         trustedCert
       }
       closeDialog(this.dialog, () => stored ? this.cbs.onUpdate(config) : this.cbs.onAdd(config))

@@ -1,12 +1,13 @@
 import type { ConnectionConfig, DisplayInfo, ControlMessage, InputMessage } from '../types'
-import { Transport, wtUrl, isValidFingerprint } from '../transport'
+import { Transport, wsUrl, isValidFingerprint } from '../transport'
 import { Decoder } from '../decoder'
 import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
-import { appendFingerprint, DEFAULT_AUTH_PORT, thumbnails } from '../store'
+import { appendFingerprint, DEFAULT_AUTH_PORT, DEFAULT_SECURE_AUTH_PORT, thumbnails } from '../store'
 import { loadIdentity, type IdentityKeyMaterial } from '../pairing/identity'
-import { AgentAuthenticationError, AgentHttpError, FetchPairingEndpoints, authenticateAgent, defaultClientName, pairWithAgent } from '../pairing/protocol'
+import { AgentHttpError, FetchPairingEndpoints, defaultClientName, pairWithAgent } from '../pairing/protocol'
 import { LocalStoragePairingStore, type PairedAgent } from '../pairing/store'
+import { loadSessionKey, saveSessionKey } from '../pairing/session-key'
 import { bitrateBps, loadSettings, type Settings, type StatsMode } from '../settings'
 import { StatsOverlay } from './stats'
 import { ConnectionHealth, poorMetric } from './health'
@@ -115,9 +116,6 @@ export class StreamPanel {
   private pairingShown = false
   private pairingBusy = false
   private gate: Gate = 'enter'
-  // Tickets are short-lived and single-use. They live only in memory and every
-  // WebTransport attempt authenticates again for a fresh one.
-  private sessionTicket = ''
   // Set once a ticket has completed a connect. Only then may a drop retry
   // automatically; before that a failure is shown as a first-connect failure.
   private authenticated = false
@@ -549,9 +547,10 @@ export class StreamPanel {
     try {
       this.identity ??= await loadIdentity()
       const result = await pairWithAgent(this.agentEndpoints(), this.identity, code, defaultClientName())
+      await saveSessionKey(this.config.id, result.sessionKey)
       if (this.destroyed) return
-      this.paired = result.pairing
-      this.pairingStore.set(this.config.id, result.pairing)
+      this.paired = { ...result.pairing, sessionKeyVersion: 1 }
+      this.pairingStore.set(this.config.id, this.paired)
       this.pinCertificate(result.pairing.certificateSha256)
       this.pairingDraft = ''
       this.pairingBusy = false
@@ -564,7 +563,7 @@ export class StreamPanel {
       this.pairingBusy = false
       if (this.destroyed) return
       const message = e instanceof AgentHttpError && e.status === 0
-        ? 'The pairing endpoint is unreachable. Browser HTTPS cannot bypass the agent\u2019s self-signed certificate during first pairing.'
+        ? 'The pairing endpoint is unreachable. Check the agent address and API port.'
         : (e as Error).message || 'Pairing failed'
       this.lastError = message
       this.gate = 'failed'
@@ -578,12 +577,15 @@ export class StreamPanel {
   private askPairing(gate: Gate): void {
     this.gate = gate
     this.authenticated = false
-    this.sessionTicket = ''
     this.setStatus('pairing')
   }
 
+  private apiPort(): number {
+    return this.config.authPort ?? (this.config.trustedCert ? DEFAULT_SECURE_AUTH_PORT : DEFAULT_AUTH_PORT)
+  }
+
   private agentEndpoints(): FetchPairingEndpoints {
-    return new FetchPairingEndpoints(this.config.host, this.config.authPort ?? DEFAULT_AUTH_PORT)
+    return new FetchPairingEndpoints(this.config.host, this.apiPort(), !!this.config.trustedCert)
   }
 
   private pinCertificate(certificateSha256: string): void {
@@ -895,23 +897,30 @@ export class StreamPanel {
     this.setStatus(this.attempt > 0 ? 'reconnecting' : 'connecting')
     try {
       this.identity ??= await loadIdentity()
-      const auth = await authenticateAgent(this.agentEndpoints(), this.identity, this.paired)
-      if (auth.spkiSha256 !== this.paired.spkiSha256 || auth.certificateSha256 !== this.paired.certificateSha256) {
-        this.paired = { ...this.paired, spkiSha256: auth.spkiSha256, certificateSha256: auth.certificateSha256 }
+      const sessionKey = await loadSessionKey(this.config.id)
+      if (!sessionKey || this.paired.sessionKeyVersion !== 1) {
+        this.connecting = false
+        this.transport.close()
+        this.lastError = 'This pairing predates encrypted WebSocket transport. Pair this device again.'
+        this.cbs.onError('Pair again: this pairing cannot encrypt the WebSocket transport')
+        this.cbs.onOutcome?.(false)
+        this.askPairing('again')
+        return
       }
-      this.pinCertificate(auth.certificateSha256)
+
       this.paired.lastSeen = Date.now()
       this.pairingStore.set(this.config.id, this.paired)
-      this.sessionTicket = auth.ticket
-
-      const fingerprints = this.activeFingerprints()
-      if (fingerprints.length === 0 && !this.config.trustedCert) {
-        throw new Error(NO_FINGERPRINT)
-      }
-      const url = wtUrl(this.config.host, this.config.port, this.sessionTicket)
-      debugLog('Connecting to', wtUrl(this.config.host, this.config.port), fingerprints.length ? `(${fingerprints.length} pinned certificate hash(es))` : '(trusted certificate)')
-      await this.transport.connect({ url, fingerprints })
-      this.sessionTicket = ''
+      const secure = !!this.config.trustedCert
+      const url = wsUrl(this.config.host, this.apiPort(), secure)
+      debugLog('Connecting to', url, secure ? '(trusted certificate)' : '(pairing-key encrypted)')
+      await this.transport.connect({
+        url,
+        deviceId: this.identity.deviceId,
+        sessionKey,
+        preferWebTransport: true,
+        webtransportHost: this.config.host,
+        webtransportPort: this.config.port
+      })
       this.connecting = false
       if (this.destroyed) {
         this.transport.close()
@@ -930,9 +939,9 @@ export class StreamPanel {
       this.maybeStart()
     } catch (e) {
       this.connecting = false
-      this.sessionTicket = ''
       if (this.destroyed) return
-      if (e instanceof AgentHttpError && e.status === 401) {
+      const raw = (e as Error).message || 'unknown error'
+      if (/unknown or revoked device/i.test(raw)) {
         this.transport.close()
         this.lastError = 'This device is unknown or was unpaired on the agent.'
         this.cbs.onError('Pair again: this device is unknown or was unpaired on the agent')
@@ -940,7 +949,7 @@ export class StreamPanel {
         this.askPairing('again')
         return
       }
-      if (e instanceof AgentAuthenticationError) {
+      if (/operation-specific reason|authentication failed|decrypt|counter mismatch/i.test(raw)) {
         this.transport.close()
         this.lastError = 'This agent does not match the saved pairing.'
         this.cbs.onError('Pair again: this agent does not match the saved pairing')
@@ -948,7 +957,7 @@ export class StreamPanel {
         this.askPairing('again')
         return
       }
-      const msg = `Connection failed: ${redactTicket((e as Error).message)}`
+      const msg = `Connection failed: ${redactTicket(raw)}`
       debugLog(msg)
       if (this.authenticated) {
         this.scheduleReconnect(msg)
@@ -977,16 +986,6 @@ export class StreamPanel {
     this.cbs.onError(message)
     this.cbs.onOutcome?.(false)
     this.setStatus('disconnected')
-  }
-
-  // Pinned hashes for this connection. Empty means "let the browser validate
-  // the certificate normally" — the agent run with --cert/--key, or behind a
-  // reverse proxy, has no cert manager and no fingerprint to pin.
-  private activeFingerprints(): string[] {
-    if (this.config.trustedCert) return []
-    const configured = this.config.fingerprints.filter(isValidFingerprint)
-    if (configured.length) return configured
-    return this.paired && isValidFingerprint(this.paired.certificateSha256) ? [this.paired.certificateSha256] : []
   }
 
   // Idempotent: `wt.closed` rejecting and the failed `connect()` await both
@@ -1205,7 +1204,6 @@ export class StreamPanel {
     this.picker.pop.close(false)
     if (this.keysLocked) keyboardApi()?.unlock?.()
     this.pairingDraft = ''
-    this.sessionTicket = ''
     this.input.detach()
     this.transport.close()
     this.decoder.close()

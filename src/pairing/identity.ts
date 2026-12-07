@@ -10,6 +10,7 @@ export interface IdentityKeyMaterial {
 export interface IdentityBacking {
   get(key: string): Promise<unknown>
   set(key: string, value: unknown): Promise<void>
+  delete?(key: string): Promise<void>
 }
 
 const DB_NAME = 'distance-client-crypto'
@@ -47,7 +48,7 @@ export async function signIdentity(identity: IdentityKeyMaterial, message: Uint8
   return new Uint8Array(await globalThis.crypto.subtle.sign({ name: 'Ed25519' }, identity.privateKey, bufferBytes(message)))
 }
 
-class IndexedDbIdentityBacking implements IdentityBacking {
+export class IndexedDbIdentityBacking implements IdentityBacking {
   private dbPromise: Promise<IDBDatabase> | null = null
 
   async get(key: string): Promise<unknown> {
@@ -64,6 +65,16 @@ class IndexedDbIdentityBacking implements IdentityBacking {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite')
       tx.objectStore(STORE).put(value, key)
+      tx.oncomplete = () => resolve()
+      tx.onerror = () => reject(tx.error)
+    })
+  }
+
+  async delete(key: string): Promise<void> {
+    const db = await this.open()
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite')
+      tx.objectStore(STORE).delete(key)
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
     })
@@ -87,5 +98,8 @@ export class MemoryIdentityBacking implements IdentityBacking {
   }
   async set(key: string, value: unknown): Promise<void> {
     this.values.set(key, value)
+  }
+  async delete(key: string): Promise<void> {
+    this.values.delete(key)
   }
 }
