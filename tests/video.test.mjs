@@ -689,6 +689,35 @@ test('certificate recovery leaves the original failure when the endpoint returns
   }
 })
 
+test('certificate recovery does not restore a deleted pairing', async () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const endpoints = authEndpoints()
+  const attempts = []
+  let finishFetch
+  const { panel } = gatedPanel(async opts => {
+    attempts.push(opts)
+    throw new Error('Opening handshake failed.')
+  }, endpoints)
+  panel.fetchCurrentFingerprint = () => new Promise(resolve => {
+    finishFetch = () => resolve('cc'.repeat(32))
+  })
+  try {
+    const connecting = panel.connect()
+    await tick()
+    assert.equal(attempts.length, 1)
+    assert.equal(typeof finishFetch, 'function')
+    panel.destroyed = true
+    panel.pairingStore.delete('c')
+    finishFetch()
+    await connecting
+    assert.equal(attempts.length, 1)
+    assert.equal(panel.pairingStore.get('c'), undefined)
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
 test('pairing gate panel keeps the draft, masks it, and fits its actions to why it is up', () => {
   const previousDocument = globalThis.document
   globalThis.document = {

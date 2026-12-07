@@ -986,6 +986,7 @@ export class StreamPanel {
       debugLog('Fingerprint recovery endpoint unavailable:', redactTicket((err as Error).message))
       return false
     }
+    if (this.destroyed) return false
     if (!/^[0-9a-f]{64}$/i.test(fetched)) {
       debugLog('Ignoring malformed fingerprint recovery response:', fetched)
       return false
