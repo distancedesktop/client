@@ -4,8 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
-    <!-- WebTransport connections are made to arbitrary agent hosts over https. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https:; media-src 'self'; img-src 'self' data: blob:;">
+    <!-- Agents are arbitrary LAN hosts. Self-signed pairing uses plaintext HTTP/WebSocket with pairing-key encryption; trusted agents use HTTPS/WSS. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http: https: ws: wss:; media-src 'self'; img-src 'self' data: blob:;">
     <title>Distance</title>
   </head>
   <body>
