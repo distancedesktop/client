@@ -214,7 +214,7 @@ func main() {
 	tr := transcript(msgA, clientName, sessionID, msgB)
 	clientPlaintext := append(append([]byte(nil), clientPub...), []byte(clientName)...)
 	agentPlaintext := append(append(append([]byte(nil), agentPub...), spki...), cert...)
-	authMessage := append(append(append([]byte("distance-auth-v1"), authNonce...), spki...), cert...)
+	authMessage := append([]byte("distance-auth-v1"), authNonce...)
 
 	out := vectorFile{
 		Description:        "distance-pair-v1 SPAKE2-edwards25519 interop vector",

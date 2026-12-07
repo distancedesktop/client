@@ -6,6 +6,7 @@ const HISTORY_KEY = 'distance-history'
 
 export const DEFAULT_PORT = 52020
 export const DEFAULT_AUTH_PORT = 52022
+export const DEFAULT_FINGERPRINT_PORT = 52021
 
 // How many rotated fingerprints to keep per connection. The agent rotates when
 // fewer than 7 days remain on a 14-day cert, so a handful covers any realistic

@@ -25,7 +25,7 @@ const { displayNumber, layoutDisplays } = await import('../src/ui/displays.ts')
 const { MemoryPairingStore } = await import('../src/pairing/store.ts')
 const { deviceIdForPublicKey } = await import('../src/pairing/identity.ts')
 const { AgentHttpError } = await import('../src/pairing/protocol.ts')
-const { b64urlDecode, b64urlEncode, concatBytes, hexToBytes, utf8 } = await import('../src/pairing/encoding.ts')
+const { b64urlDecode, b64urlEncode, concatBytes, utf8 } = await import('../src/pairing/encoding.ts')
 
 const testIdentityKeys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
 const testIdentityPublic = new Uint8Array(await crypto.subtle.exportKey('raw', testIdentityKeys.publicKey))
@@ -412,13 +412,11 @@ test('unsupported fullscreen leaves the fullscreen control unpressed', () => {
 // pairing/ticket connect state machine.
 const agentSecret = new Uint8Array(32).fill(7)
 const agentPublic = ed25519.getPublicKey(agentSecret)
-const pairedSpkiBytes = hexToBytes('aa'.repeat(32))
 const pairedSpkiHex = 'aa'.repeat(32)
 const pairedCertHex = 'bb'.repeat(32)
-const pairedCertBytes = hexToBytes(pairedCertHex)
 
 function authEndpoints(ticketPrefix = 'ticket') {
-  const state = { calls: [], tickets: 0, nonce: new Uint8Array(32) }
+  const state = { calls: [], tickets: 0, nonce: new Uint8Array(32), spkiHash: pairedSpkiHex, certHash: pairedCertHex }
   return {
     state,
     async get(path) {
@@ -429,13 +427,13 @@ function authEndpoints(ticketPrefix = 'ticket') {
       state.calls.push({ path, body: structuredClone(body) })
       if (path === '/auth/v1/challenge') {
         state.nonce = new Uint8Array(32).fill(state.tickets + 1)
-        const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes, pairedCertBytes), agentSecret)
+        const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), state.nonce), agentSecret)
         return { nonce: b64urlEncode(state.nonce), agent_sig: b64urlEncode(sig) }
       }
       if (path === '/auth/v1/response') {
-        const signed = concatBytes(utf8('distance-auth-v1'), state.nonce, pairedSpkiBytes, pairedCertBytes)
+        const signed = concatBytes(utf8('distance-auth-v1'), state.nonce)
         if (!ed25519.verify(b64urlDecode(body.sig), signed, testIdentity.publicKey)) throw new Error('bad client signature')
-        return { ticket: `${ticketPrefix}-${++state.tickets}` }
+        return { ticket: `${ticketPrefix}-${++state.tickets}`, spki_hash: state.spkiHash, cert_hash: state.certHash }
       }
       throw new Error(`unexpected endpoint ${path}`)
     }
@@ -482,7 +480,8 @@ function gatedPanel(connect, endpoints = authEndpoints(), { paired = true } = {}
     streaming: false,
     live: false,
     displays: [],
-    agentEndpoints: () => endpoints
+    agentEndpoints: () => endpoints,
+    fetchCurrentFingerprint: async () => null
   })
   return { panel, statuses, endpoints }
 }
@@ -526,7 +525,7 @@ test('pairing gate: a different paired agent shows Pair again without erasing th
     if (path !== '/auth/v1/challenge') return post(path, body)
     endpoints.state.calls.push({ path, body: structuredClone(body) })
     endpoints.state.nonce = new Uint8Array(32).fill(9)
-    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), endpoints.state.nonce, pairedSpkiBytes, pairedCertBytes), replacementSecret)
+    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), endpoints.state.nonce), replacementSecret)
     return { nonce: b64urlEncode(endpoints.state.nonce), agent_sig: b64urlEncode(sig) }
   }
   const { panel, statuses } = gatedPanel(async () => {
@@ -594,6 +593,97 @@ test('ticket connect: a browser error echoing the URL never puts the ticket in t
     assert.match(panel.lastError, /ticket=\[redacted\]/)
     assert.equal(panel.lastError.includes('ticket-1'), false)
     assert.equal(getDebugLogs().some(line => line.includes('ticket-1')), false)
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('auth uses the agent\'s current certificate hash before the first transport attempt', async () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const rotatedCertHex = 'cc'.repeat(32)
+  const endpoints = authEndpoints()
+  endpoints.state.certHash = rotatedCertHex
+  const attempts = []
+  let fetches = 0
+  const { panel, statuses } = gatedPanel(async opts => attempts.push(opts), endpoints)
+  panel.fetchCurrentFingerprint = async () => {
+    fetches++
+    throw new Error('endpoint must not be needed')
+  }
+  try {
+    await panel.connect()
+    assert.equal(statuses.at(-1), 'connected')
+    assert.equal(attempts.length, 1)
+    assert.equal(attempts[0].fingerprints[0], rotatedCertHex)
+    assert.equal(fetches, 0)
+    assert.equal(panel.pairingStore.get('c').certificateSha256, rotatedCertHex)
+    assert.deepEqual(endpoints.state.calls.map(r => r.path), ['/auth/v1/challenge', '/auth/v1/response'])
+  } finally {
+    console.debug = previousDebug
+  }
+})
+
+test('certificate failure fetches the plaintext fingerprint and retries without re-pairing', async () => {
+  const previousDebug = console.debug
+  const previousFetch = globalThis.fetch
+  console.debug = () => {}
+  const rotatedCertHex = 'cc'.repeat(32)
+  const endpoints = authEndpoints()
+  const attempts = []
+  const fetches = []
+  globalThis.fetch = async url => {
+    fetches.push(String(url))
+    return { ok: true, text: async () => `${rotatedCertHex}\n` }
+  }
+  const { panel, statuses } = gatedPanel(async opts => {
+    attempts.push(opts)
+    if (attempts.length === 1) throw new Error('Opening handshake failed.')
+  }, endpoints)
+  delete panel.fetchCurrentFingerprint
+  try {
+    await panel.connect()
+    assert.equal(statuses.at(-1), 'connected', panel.lastError)
+    assert.equal(attempts.length, 2)
+    assert.deepEqual(fetches, ['http://desk.local:52021/fingerprint'])
+    assert.equal(new URL(attempts[0].url).searchParams.get('ticket'), 'ticket-1')
+    assert.equal(new URL(attempts[1].url).searchParams.get('ticket'), 'ticket-1', 'the unused ticket is retried')
+    assert.equal(attempts[0].fingerprints[0], pairedCertHex)
+    assert.equal(attempts[1].fingerprints[0], rotatedCertHex)
+    assert.equal(endpoints.state.tickets, 1, 'recovery does not authenticate or pair again')
+    assert.deepEqual(endpoints.state.calls.map(r => r.path), ['/auth/v1/challenge', '/auth/v1/response'])
+    assert.equal(panel.pairingStore.get('c').certificateSha256, rotatedCertHex)
+    assert.equal(panel.config.fingerprints[0], rotatedCertHex)
+    assert.equal(statuses.includes('pairing'), false)
+  } finally {
+    console.debug = previousDebug
+    if (previousFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = previousFetch
+  }
+})
+
+test('certificate recovery leaves the original failure when the endpoint returns the pinned hash', async () => {
+  const previousDebug = console.debug
+  console.debug = () => {}
+  const endpoints = authEndpoints()
+  const attempts = []
+  let fetches = 0
+  const { panel } = gatedPanel(async opts => {
+    attempts.push(opts)
+    throw new Error('Opening handshake failed.')
+  }, endpoints)
+  panel.fetchCurrentFingerprint = async () => {
+    fetches++
+    return pairedCertHex
+  }
+  try {
+    await panel.connect()
+    assert.equal(panel.status, 'disconnected')
+    assert.equal(attempts.length, 1)
+    assert.equal(fetches, 1)
+    assert.match(panel.lastError, /Opening handshake failed/)
+    assert.equal(panel.pairingStore.get('c').certificateSha256, pairedCertHex)
+    assert.equal(panel.gate, 'enter', 'a transport failure is not a re-pairing prompt')
   } finally {
     console.debug = previousDebug
   }

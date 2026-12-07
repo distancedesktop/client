@@ -2,7 +2,7 @@ import { ed25519 } from '@noble/curves/ed25519'
 import { hkdf } from '@noble/hashes/hkdf'
 import { hmac } from '@noble/hashes/hmac'
 import { sha256 } from '@noble/hashes/sha256'
-import { b64urlDecode, b64urlEncode, bufferBytes, bytesToHex, concatBytes, equalBytes, hexToBytes, utf8 } from './encoding'
+import { b64urlDecode, b64urlEncode, bufferBytes, bytesToHex, concatBytes, equalBytes, utf8 } from './encoding'
 import { deviceIdForPublicKey, signIdentity, type IdentityKeyMaterial } from './identity'
 import type { PairedAgent } from './store'
 import { finishSpake2, pairingTranscript, startSpake2 } from './spake2'
@@ -147,16 +147,10 @@ export async function authenticateAgent(
   const nonce = b64urlDecode(challenge.nonce)
   if (nonce.length !== 32) throw new Error('agent auth nonce is malformed')
 
-  if (!/^[0-9a-f]{64}$/.test(paired.spkiSha256) || !/^[0-9a-f]{64}$/.test(paired.certificateSha256)) {
-    throw new Error('stored agent certificate pins are malformed')
-  }
-  const spki = hexToBytes(paired.spkiSha256)
-  const certificate = hexToBytes(paired.certificateSha256)
-
-  // distance-auth-v1 signs the nonce plus the certificate pins sealed into the
-  // original pairing exchange. Fresh /api/info values are deliberately not
-  // trusted here: a different certificate must fail auth until re-pairing.
-  const signed = concatBytes(AUTH_CONTEXT, nonce, spki, certificate)
+  // distance-auth-v1 signs only the nonce. The agent's current TLS hashes are
+  // returned after this identity proof, so certificate rotation never requires
+  // re-pairing; those hashes are WebTransport parameters, not auth secrets.
+  const signed = concatBytes(AUTH_CONTEXT, nonce)
   const agentPublicKey = b64urlDecode(paired.agentPublicKey)
   let agentValid = false
   try {
@@ -169,11 +163,17 @@ export async function authenticateAgent(
   const response = await endpoints.post('/auth/v1/response', {
     device_id: identity.deviceId,
     sig: b64urlEncode(clientSig)
-  }) as { ticket?: unknown }
-  if (typeof response.ticket !== 'string' || response.ticket.length === 0) {
+  }) as { ticket?: unknown, spki_hash?: unknown, cert_hash?: unknown }
+  if (typeof response.ticket !== 'string' || response.ticket.length === 0 ||
+      typeof response.spki_hash !== 'string' || !/^[0-9a-f]{64}$/i.test(response.spki_hash) ||
+      typeof response.cert_hash !== 'string' || !/^[0-9a-f]{64}$/i.test(response.cert_hash)) {
     throw new Error('agent returned a malformed auth response')
   }
-  return { ticket: response.ticket, spkiSha256: paired.spkiSha256, certificateSha256: paired.certificateSha256 }
+  return {
+    ticket: response.ticket,
+    spkiSha256: response.spki_hash.toLowerCase(),
+    certificateSha256: response.cert_hash.toLowerCase()
+  }
 }
 
 async function responseError(res: Response): Promise<string> {

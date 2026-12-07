@@ -7,8 +7,8 @@ export interface ConnectionConfig {
   host: string
   port: number
   // SHA-256 whole-certificate hashes (hex) passed to WebTransport. Pairing
-  // also stores the agent SPKI hash for protocol authentication, but that
-  // value is distinct and is never usable as a WebTransport certificate pin.
+  // also stores the agent SPKI hash as TLS metadata, but that value is
+  // distinct and is never usable as a WebTransport certificate pin.
   // Empty until pairing completes (or when trustedCert is set for proxies).
   fingerprints: string[]
   // HTTPS pairing/auth port. The existing agent serves WebTransport on UDP

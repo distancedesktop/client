@@ -54,20 +54,24 @@ is the same vector committed by the agent, and the tiny
 Go/filippo.io-edwards25519 reference in `testdata/spake2-reference` pin these
 details. Pairing seals the agent's SPKI and whole-certificate hashes into the
 paired metadata. During authentication both signatures cover
-`distance-auth-v1 || nonce || pinned_spki_sha256 || pinned_certificate_sha256`;
-fresh `/api/info` values are not trusted for auth, and a rotated or mismatched
-certificate requires re-pairing in v1. The pinned certificate hash is also the
-WebTransport pin.
+`distance-auth-v1 || nonce`; the authenticated response returns the agent's
+current SPKI and certificate hashes, so certificate rotation does not require
+re-pairing. If a WebTransport pinned-certificate check still fails (for example
+because the cert rotated after authentication), the client reads the agent's
+plaintext `GET /fingerprint` endpoint on TCP 52021 and retries with that current
+hash. The certificate hash is only a WebTransport connection parameter, not an
+authentication secret.
 
 Two parts of the ideal pairing design cannot be implemented literally by a
 pure-browser client: `fetch` cannot disable certificate verification for the
 first self-signed HTTPS pairing request, and WebTransport
 `serverCertificateHashes` pins the hash of the whole certificate rather than
 only its SPKI. The client therefore keeps the protocol SPKI hash and the
-browser-consumed certificate hash as distinct values. Pairing endpoints
-must additionally be reachable in a way the browser trusts and permits under
-CORS (normally the agent's own embedded same-origin viewer; for development,
-a local trusted shim/proxy or a CA-trusted deployment) unless the runtime
+browser-consumed certificate hash as distinct values. Pairing and plaintext
+fingerprint endpoints must additionally be reachable in a way the browser
+trusts and permits under CORS (normally the agent's own embedded same-origin
+viewer; for development, a local trusted shim/proxy or a CA-trusted deployment)
+unless the runtime
 provides a native certificate-verification escape hatch.
 
 ## Protocol

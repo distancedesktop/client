@@ -1,9 +1,9 @@
 import type { ConnectionConfig, DisplayInfo, ControlMessage, InputMessage } from '../types'
-import { Transport, wtUrl, isValidFingerprint } from '../transport'
+import { Transport, wtUrl, isValidFingerprint, normalizeFingerprint } from '../transport'
 import { Decoder } from '../decoder'
 import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
-import { appendFingerprint, DEFAULT_AUTH_PORT, thumbnails } from '../store'
+import { appendFingerprint, DEFAULT_AUTH_PORT, DEFAULT_FINGERPRINT_PORT, thumbnails } from '../store'
 import { loadIdentity, type IdentityKeyMaterial } from '../pairing/identity'
 import { AgentAuthenticationError, AgentHttpError, FetchPairingEndpoints, authenticateAgent, defaultClientName, pairWithAgent } from '../pairing/protocol'
 import { LocalStoragePairingStore, type PairedAgent } from '../pairing/store'
@@ -896,10 +896,12 @@ export class StreamPanel {
     try {
       this.identity ??= await loadIdentity()
       const auth = await authenticateAgent(this.agentEndpoints(), this.identity, this.paired)
-      if (auth.spkiSha256 !== this.paired.spkiSha256 || auth.certificateSha256 !== this.paired.certificateSha256) {
+      const certificateChanged = auth.certificateSha256 !== this.paired.certificateSha256
+      if (auth.spkiSha256 !== this.paired.spkiSha256 || certificateChanged) {
         this.paired = { ...this.paired, spkiSha256: auth.spkiSha256, certificateSha256: auth.certificateSha256 }
       }
       this.pinCertificate(auth.certificateSha256)
+      if (certificateChanged) this.cbs.onConfigChange()
       this.paired.lastSeen = Date.now()
       this.pairingStore.set(this.config.id, this.paired)
       this.sessionTicket = auth.ticket
@@ -910,7 +912,7 @@ export class StreamPanel {
       }
       const url = wtUrl(this.config.host, this.config.port, this.sessionTicket)
       debugLog('Connecting to', wtUrl(this.config.host, this.config.port), fingerprints.length ? `(${fingerprints.length} pinned certificate hash(es))` : '(trusted certificate)')
-      await this.transport.connect({ url, fingerprints })
+      await this.connectTransport(url, fingerprints)
       this.sessionTicket = ''
       this.connecting = false
       if (this.destroyed) {
@@ -958,6 +960,63 @@ export class StreamPanel {
       this.cbs.onError(msg)
       this.cbs.onOutcome?.(false)
       this.fail(msg.replace(/^Connection failed: /, ''))
+    }
+  }
+
+  // Browser WebTransport failures do not reliably say whether the pinned
+  // certificate hash was the cause. For a pinned paired agent, ask the
+  // plaintext endpoint once: a different valid hash is enough evidence to retry
+  // with it, while an unchanged/unavailable answer leaves the original error.
+  private async connectTransport(url: string, fingerprints: string[]): Promise<void> {
+    try {
+      await this.transport.connect({ url, fingerprints })
+    } catch (err) {
+      if (!await this.refreshFingerprintAfterCertFailure(fingerprints)) throw err
+      this.transport.close()
+      await this.transport.connect({ url, fingerprints: this.activeFingerprints() })
+    }
+  }
+
+  private async refreshFingerprintAfterCertFailure(current: string[]): Promise<boolean> {
+    if (this.destroyed || this.config.trustedCert || !this.paired || current.length === 0) return false
+    let fetched: string
+    try {
+      fetched = await this.fetchCurrentFingerprint()
+    } catch (err) {
+      debugLog('Fingerprint recovery endpoint unavailable:', redactTicket((err as Error).message))
+      return false
+    }
+    if (!/^[0-9a-f]{64}$/i.test(fetched)) {
+      debugLog('Ignoring malformed fingerprint recovery response:', fetched)
+      return false
+    }
+    const fingerprint = fetched.toLowerCase()
+    if (current.some(fp => normalizeFingerprint(fp) === fingerprint)) {
+      debugLog('Fingerprint recovery returned the hash already pinned; not retrying')
+      return false
+    }
+
+    this.paired = { ...this.paired, certificateSha256: fingerprint, lastSeen: Date.now() }
+    this.pairingStore.set(this.config.id, this.paired)
+    this.pinCertificate(fingerprint)
+    this.cbs.onConfigChange()
+    debugLog('Retrying with the agent\u2019s current certificate fingerprint')
+    return true
+  }
+
+  private async fetchCurrentFingerprint(): Promise<string> {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 5000)
+    try {
+      const res = await fetch(fingerprintEndpointUrl(this.config.host), {
+        credentials: 'omit',
+        cache: 'no-store',
+        signal: controller.signal
+      })
+      if (!res.ok) throw new Error(`fingerprint endpoint returned HTTP ${res.status}`)
+      return (await res.text()).trim()
+    } finally {
+      clearTimeout(timer)
     }
   }
 
@@ -1212,6 +1271,11 @@ export class StreamPanel {
     this.root.replaceChildren()
     delete this.root.dataset.state
   }
+}
+
+function fingerprintEndpointUrl(host: string): string {
+  const clean = host.replace(/^https?:\/\//, '').replace(/\/$/, '')
+  return `http://${clean}:${DEFAULT_FINGERPRINT_PORT}/fingerprint`
 }
 
 // Browsers can echo the connect URL in an error (an invalid one, say); its
