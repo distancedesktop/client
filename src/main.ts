@@ -10,6 +10,7 @@ import { CommandOverlay, type Command } from './ui/palette'
 import { kbds, modKey } from './ui/controls'
 import { $, debugLog } from './util'
 import { LocalStoragePairingStore } from './pairing/store'
+import { deleteSessionKey } from './pairing/session-key'
 
 const appEl = $('#app')
 const homeEl = $('#home')
@@ -59,6 +60,7 @@ const home = new Home(homeEl, {
 
 function removeConnection(id: string): void {
   new LocalStoragePairingStore().delete(id)
+  void deleteSessionKey(id)
   saveConnections(loadConnections().filter(c => c.id !== id))
   forgetHistory(id)
   thumbnails.delete(id)

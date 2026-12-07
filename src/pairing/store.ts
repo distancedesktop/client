@@ -12,6 +12,10 @@ export interface PairedAgent {
   clientName: string
   pairedAt: number
   lastSeen?: number
+  // Version 1 means the pairing-derived WebSocket session key is expected in
+  // non-extractable IndexedDB storage. Pairings written before that key existed
+  // must be repeated; plaintext transport cannot fall back to unencrypted media.
+  sessionKeyVersion?: number
 }
 
 export interface PairingStore {

@@ -28,6 +28,9 @@ export interface RandomSource {
 
 export interface PairingResult {
   pairing: PairedAgent
+  // Raw bytes are returned only so the caller can import them as a
+  // non-extractable WebCrypto key and then zero this copy.
+  sessionKey: Uint8Array
 }
 
 export interface AuthResult {
@@ -51,10 +54,11 @@ export function defaultClientName(): string {
 
 // Deterministic key schedule specified by the pairing design. `info` is the
 // exact ASCII string "confirm" or "seal".
-function pairKeys(shared: Uint8Array): { confirm: Uint8Array, seal: Uint8Array } {
+function pairKeys(shared: Uint8Array): { confirm: Uint8Array, seal: Uint8Array, session: Uint8Array } {
   return {
     confirm: hkdf(sha256, shared, PAIR_SALT, utf8('confirm'), 32),
-    seal: hkdf(sha256, shared, PAIR_SALT, utf8('seal'), 32)
+    seal: hkdf(sha256, shared, PAIR_SALT, utf8('seal'), 32),
+    session: hkdf(sha256, shared, PAIR_SALT, utf8('session'), 32)
   }
 }
 
@@ -121,6 +125,7 @@ export async function pairWithAgent(
   const spki = plaintext.slice(32, 64)
   const certificate = plaintext.slice(64, 96)
   return {
+    sessionKey: keys.session,
     pairing: {
       agentDeviceId: deviceIdForPublicKey(agentPublicKey),
       agentPublicKey: b64urlEncode(agentPublicKey),
@@ -189,9 +194,9 @@ async function responseError(res: Response): Promise<string> {
 export class FetchPairingEndpoints implements PairingEndpoints {
   private baseUrl: string
 
-  constructor(host: string, port: number) {
+  constructor(host: string, port: number, secure = true) {
     const clean = host.replace(/^https?:\/\//, '').replace(/\/$/, '')
-    this.baseUrl = `https://${clean}:${port}`
+    this.baseUrl = `${secure ? 'https' : 'http'}://${clean}:${port}`
   }
 
   async get(path: string): Promise<unknown> {

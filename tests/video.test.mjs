@@ -27,6 +27,52 @@ const { deviceIdForPublicKey } = await import('../src/pairing/identity.ts')
 const { AgentHttpError } = await import('../src/pairing/protocol.ts')
 const { b64urlDecode, b64urlEncode, concatBytes, hexToBytes, utf8 } = await import('../src/pairing/encoding.ts')
 
+
+// Minimal in-memory IndexedDB sufficient for the identity/session-key backing
+// used by StreamPanel tests. Operations complete asynchronously like real IDB.
+const idbStores = new Map()
+function installFakeIndexedDB() {
+  globalThis.indexedDB = {
+    open() {
+      const req = {}
+      queueMicrotask(() => {
+        req.result = {
+          transaction(storeName) {
+            if (!idbStores.has(storeName)) idbStores.set(storeName, new Map())
+            const data = idbStores.get(storeName)
+            const tx = {}
+            const completeSoon = () => queueMicrotask(() => tx.oncomplete?.())
+            tx.objectStore = () => ({
+              get(key) {
+                const request = {}
+                queueMicrotask(() => {
+                  request.result = data.get(key)
+                  request.onsuccess?.()
+                  completeSoon()
+                })
+                return request
+              },
+              put(value, key) {
+                data.set(key, value)
+                completeSoon()
+              },
+              delete(key) {
+                data.delete(key)
+                completeSoon()
+              }
+            })
+            return tx
+          },
+          close() {}
+        }
+        req.onsuccess?.()
+      })
+      return req
+    }
+  }
+}
+installFakeIndexedDB()
+
 const testIdentityKeys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
 const testIdentityPublic = new Uint8Array(await crypto.subtle.exportKey('raw', testIdentityKeys.publicKey))
 const testIdentity = {
@@ -34,6 +80,9 @@ const testIdentity = {
   publicKey: testIdentityPublic,
   deviceId: deviceIdForPublicKey(testIdentityPublic)
 }
+
+const testSessionKey = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(3), 'HKDF', false, ['deriveKey'])
+idbStores.set('identity', new Map([['ws-session-key:c', testSessionKey]]))
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -295,7 +344,6 @@ test('transport close is harmless when empty, active or already closed', async (
 
 test('transport.closed rejection and close during its notification do not leak rejections', async () => {
   const previousWT = globalThis.WebTransport
-  const previousWindow = globalThis.window
   let rejectClosed
   globalThis.WebTransport = class {
     ready = Promise.resolve()
@@ -303,15 +351,15 @@ test('transport.closed rejection and close during its notification do not leak r
     async createBidirectionalStream() {
       return {
         writable: { getWriter: () => ({ close: () => Promise.reject(new Error('The session is closed')) }) },
-        readable: { getReader: () => ({}) }
+        readable: { getReader: () => ({ read: () => new Promise(() => {}) }) }
       }
+    }
+    get incomingUnidirectionalStreams() {
+      return { getReader: () => ({ read: () => new Promise(() => {}) }) }
     }
     close() { throw new Error('The session is closed') }
   }
-  globalThis.window = { setInterval: () => 1, clearInterval() {} }
   const t = new Transport()
-  t.readControlLoop = async () => {}
-  t.readVideoLoop = async () => {}
   let notifications = 0
   t.onMessage(() => {
     notifications++
@@ -319,7 +367,8 @@ test('transport.closed rejection and close during its notification do not leak r
     throw new Error('The session is closed')
   })
   try {
-    await t.connect({ url: 'https://localhost:52020/wt', fingerprints: [] })
+    assert.equal(await t.tryWebTransportUpgrade('https://localhost:52020/wt', ''), true)
+    t.active = 'wt'
     rejectClosed(new Error('The session is closed'))
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(notifications, 1)
@@ -328,8 +377,6 @@ test('transport.closed rejection and close during its notification do not leak r
     t.close()
     if (previousWT === undefined) delete globalThis.WebTransport
     else globalThis.WebTransport = previousWT
-    if (previousWindow === undefined) delete globalThis.window
-    else globalThis.window = previousWindow
   }
 })
 
@@ -453,7 +500,8 @@ function gatedPanel(connect, endpoints = authEndpoints(), { paired = true } = {}
       spkiSha256: pairedSpkiHex,
       certificateSha256: pairedCertHex,
       clientName: 'Test client',
-      pairedAt: Date.now()
+      pairedAt: Date.now(),
+      sessionKeyVersion: 1
     })
   }
   Object.assign(panel, {
@@ -499,39 +547,21 @@ test('pairing gate: an unpaired host prompts before any network connect', async 
   assert.equal(urls.length, 0)
 })
 
-test('pairing gate: auth 401 keeps the stored pairing and shows Pair again', async () => {
-  const endpoints = {
-    state: { calls: [] },
-    async post(path) {
-      this.state.calls.push(path)
-      throw new AgentHttpError(401, 'unknown device')
-    }
-  }
+test('pairing gate: an unknown or revoked device keeps the stored pairing and shows Pair again', async () => {
   const { panel, statuses } = gatedPanel(async () => {
-    throw new Error('transport must not be attempted')
-  }, endpoints)
+    throw new Error('unknown or revoked device')
+  })
   await panel.connect()
   assert.equal(statuses.at(-1), 'pairing')
   assert.equal(panel.gate, 'again')
   assert.notEqual(panel.paired, undefined)
   assert.notEqual(panel.pairingStore.get('c'), undefined)
-  assert.deepEqual(endpoints.state.calls, ['/auth/v1/challenge'])
 })
 
 test('pairing gate: a different paired agent shows Pair again without erasing the saved pairing', async () => {
-  const endpoints = authEndpoints()
-  const replacementSecret = new Uint8Array(32).fill(8)
-  const post = endpoints.post
-  endpoints.post = async (path, body) => {
-    if (path !== '/auth/v1/challenge') return post(path, body)
-    endpoints.state.calls.push({ path, body: structuredClone(body) })
-    endpoints.state.nonce = new Uint8Array(32).fill(9)
-    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), endpoints.state.nonce, pairedSpkiBytes, pairedCertBytes), replacementSecret)
-    return { nonce: b64urlEncode(endpoints.state.nonce), agent_sig: b64urlEncode(sig) }
-  }
   const { panel, statuses } = gatedPanel(async () => {
-    throw new Error('transport must not be attempted')
-  }, endpoints)
+    throw new Error('The operation failed for an operation-specific reason')
+  })
   await panel.connect()
   assert.equal(statuses.at(-1), 'pairing')
   assert.equal(panel.gate, 'again')
@@ -539,24 +569,26 @@ test('pairing gate: a different paired agent shows Pair again without erasing th
   assert.notEqual(panel.pairingStore.get('c'), undefined)
 })
 
-test('ticket connect: first failure is not a pairing prompt; reconnects authenticate fresh tickets without a code', async () => {
+test('websocket connect: first failure is not a pairing prompt; reconnects use the pairing session key without a code', async () => {
   const previousWindow = globalThis.window
   const previousDebug = console.debug
   const timers = []
   globalThis.window = { setTimeout: fn => timers.push(fn), clearTimeout() {}, setInterval: () => 1, clearInterval() {} }
   console.debug = () => {}
   const urls = []
+  const keys = []
   let refuse = false
-  const endpoints = authEndpoints()
-  const { panel, statuses } = gatedPanel(async ({ url }) => {
+  const { panel, statuses } = gatedPanel(async ({ url, sessionKey }) => {
     urls.push(url)
+    keys.push(sessionKey)
     if (refuse) throw new Error('Opening handshake failed.')
-  }, endpoints)
+  })
   try {
     await panel.connect()
     assert.equal(statuses.at(-1), 'connected')
-    assert.equal(new URL(urls[0]).searchParams.get('ticket'), 'ticket-1')
-    assert.equal(endpoints.state.tickets, 1)
+    assert.equal(urls[0], 'ws://desk.local:52021/ws')
+    assert.equal(new URL(urls[0]).searchParams.has('ticket'), false)
+    assert.equal(keys[0], testSessionKey)
 
     refuse = true
     panel.handleMessage({ type: 'transport-closed' })
@@ -571,10 +603,9 @@ test('ticket connect: first failure is not a pairing prompt; reconnects authenti
       await tick()
     }
     assert.equal(statuses.at(-1), 'connected')
-    assert.equal(new URL(urls.at(-1)).searchParams.get('ticket'), `ticket-${endpoints.state.tickets}`)
-    assert.ok(endpoints.state.tickets >= 2, 'each reconnect gets a fresh single-use ticket')
+    assert.ok(urls.length >= 2, 'each reconnect opens a fresh WebSocket')
+    assert.ok(keys.every(k => k === testSessionKey), 'reconnects reuse the stored non-extractable pairing key')
     assert.ok(!statuses.includes('pairing'), 'reconnects never ask for the pairing code again')
-    assert.equal(JSON.stringify(endpoints.state.calls).includes('123456'), false)
   } finally {
     console.debug = previousDebug
     if (previousWindow === undefined) delete globalThis.window
@@ -582,18 +613,21 @@ test('ticket connect: first failure is not a pairing prompt; reconnects authenti
   }
 })
 
-test('ticket connect: a browser error echoing the URL never puts the ticket in the log or on screen', async () => {
+test('websocket connect URLs carry no bearer ticket', async () => {
   const previousDebug = console.debug
   console.debug = () => {}
+  const urls = []
   const { panel } = gatedPanel(async ({ url }) => {
-    throw new SyntaxError(`Failed to construct 'WebTransport': The URL '${url}' is invalid.`)
+    urls.push(url)
+    throw new SyntaxError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`)
   })
   try {
     await panel.connect()
     assert.equal(panel.status, 'disconnected')
-    assert.match(panel.lastError, /ticket=\[redacted\]/)
-    assert.equal(panel.lastError.includes('ticket-1'), false)
-    assert.equal(getDebugLogs().some(line => line.includes('ticket-1')), false)
+    assert.equal(urls[0], 'ws://desk.local:52021/ws')
+    assert.equal(urls[0].includes('ticket='), false)
+    assert.equal(panel.lastError.includes('ticket='), false)
+    assert.equal(getDebugLogs().some(line => line.includes('ticket=')), false)
   } finally {
     console.debug = previousDebug
   }

@@ -11,12 +11,13 @@ export interface ConnectionConfig {
   // value is distinct and is never usable as a WebTransport certificate pin.
   // Empty until pairing completes (or when trustedCert is set for proxies).
   fingerprints: string[]
-  // HTTPS pairing/auth port. The existing agent serves WebTransport on UDP
-  // 52020 and its HTTPS web endpoint on TCP 52022; the auth default is 52022.
+  // Pairing/auth and WebSocket TCP port. Self-signed agents use plaintext HTTP
+  // on 52021 with pairing-key session encryption; CA-trusted agents use HTTPS
+  // on 52022. WebTransport itself remains on `port` (UDP 52020 by default).
   authPort?: number
   // Agent is behind a reverse proxy or serves a publicly trusted cert
-  // (agent run with --cert/--key). No fingerprint pinning, no cert manager,
-  // so no fingerprint-refresh push either.
+  // (agent run with --cert/--key). Trusted certs use HTTPS/WSS; self-signed
+  // agents use plaintext HTTP/WS plus pairing-key session encryption.
   trustedCert?: boolean
 }
 
