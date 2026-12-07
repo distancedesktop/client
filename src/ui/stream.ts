@@ -917,7 +917,9 @@ export class StreamPanel {
         url,
         deviceId: this.identity.deviceId,
         sessionKey,
-        preferWebTransport: true
+        preferWebTransport: true,
+        webtransportHost: this.config.host,
+        webtransportPort: this.config.port
       })
       this.connecting = false
       if (this.destroyed) {

@@ -9,6 +9,12 @@ export interface ConnectOptions {
   // AES-GCM keys are derived with the client/server hello nonces.
   sessionKey: CryptoKey
   preferWebTransport?: boolean
+  // Host/port used for the plaintext or WSS control connection. The agent may
+  // advertise a different interface address for UDP WebTransport, but browsers
+  // must use the address that already reached this agent when names, NAT or
+  // interface ordering disagree.
+  webtransportHost?: string
+  webtransportPort?: number
 }
 
 export interface TransportStats {
@@ -121,6 +127,14 @@ function bytesCopy(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(bytes.length))
   out.set(bytes)
   return out
+}
+
+function rewriteWebTransportURL(rawURL: string, host?: string, port?: number): string {
+  if (!host && !port) return rawURL
+  const url = new URL(rawURL)
+  if (host) url.hostname = host.replace(/^\[|\]$/g, '')
+  if (port) url.port = String(port)
+  return url.toString()
 }
 
 function concatBytes(...parts: Uint8Array[]): Uint8Array {
@@ -327,7 +341,7 @@ export class Transport {
       let upgraded = false
       if (opts.preferWebTransport !== false && upgrade && typeof upgrade.url === 'string' && typeof WebTransport !== 'undefined') {
         const fingerprint = typeof upgrade.fingerprint === 'string' ? upgrade.fingerprint : ''
-        upgraded = await this.tryWebTransportUpgrade(upgrade.url, fingerprint)
+        upgraded = await this.tryWebTransportUpgrade(rewriteWebTransportURL(upgrade.url, opts.webtransportHost, opts.webtransportPort), fingerprint)
       }
       if (upgraded) {
         this.promoteWebTransport()
