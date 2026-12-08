@@ -552,6 +552,7 @@ export class StreamPanel {
     try {
       this.identity ??= await loadIdentity()
       const result = await pairWithAgent(this.pairingEndpoints(), this.identity, code, defaultClientName())
+      if (this.destroyed) return
       await saveSessionKey(this.config.id, result.sessionKey)
       if (this.destroyed) return
       this.paired = { ...result.pairing, sessionKeyVersion: 1 }

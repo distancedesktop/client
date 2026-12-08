@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerHooks } from 'node:module'
 import { ed25519 } from '@noble/curves/ed25519'
+import { hkdf } from '@noble/hashes/hkdf'
+import { hmac } from '@noble/hashes/hmac'
+import { sha256 } from '@noble/hashes/sha256'
 import { VideoRecordParser } from '../src/video.ts'
 import { Decoder } from '../src/decoder.ts'
 
@@ -25,6 +28,7 @@ const { displayNumber, layoutDisplays } = await import('../src/ui/displays.ts')
 const { MemoryPairingStore } = await import('../src/pairing/store.ts')
 const { deviceIdForPublicKey } = await import('../src/pairing/identity.ts')
 const { AgentHttpError } = await import('../src/pairing/protocol.ts')
+const { startSpake2Agent, finishSpake2Agent, pairingTranscript } = await import('../src/pairing/spake2.ts')
 const { b64urlDecode, b64urlEncode, concatBytes, hexToBytes, utf8 } = await import('../src/pairing/encoding.ts')
 
 
@@ -72,6 +76,65 @@ function installFakeIndexedDB() {
   }
 }
 installFakeIndexedDB()
+
+
+function pairingKeys(shared) {
+  return {
+    confirm: hkdf(sha256, shared, utf8('distance-pair-v1'), utf8('confirm'), 32),
+    seal: hkdf(sha256, shared, utf8('distance-pair-v1'), utf8('seal'), 32)
+  }
+}
+
+async function sealPairing(key, plaintext) {
+  const nonce = new Uint8Array(12).fill(4)
+  const cryptoKey = await crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, false, ['encrypt'])
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, cryptoKey, plaintext))
+  return concatBytes(nonce, ciphertext)
+}
+
+class RacePairingAgent {
+  constructor(code) {
+    this.code = code
+    this.agentPublic = ed25519.getPublicKey(new Uint8Array(32).fill(7))
+    this.spki = new Uint8Array(32).fill(9)
+    this.certificate = new Uint8Array(32).fill(8)
+  }
+
+  async get(path) {
+    if (path === '/api/info') return {}
+    throw new AgentHttpError(404, 'not found')
+  }
+
+  async post(path, body) {
+    if (path === '/pair/v1/start') {
+      const started = startSpake2Agent(this.code)
+      this.session = {
+        state: started.state,
+        messageA: b64urlDecode(body.pake_msg_A),
+        messageB: started.message,
+        clientName: body.client_name,
+        id: 'race-session'
+      }
+      return { pake_msg_B: b64urlEncode(started.message), session_id: this.session.id }
+    }
+    if (path === '/pair/v1/finish') {
+      const session = this.session
+      const shared = finishSpake2Agent(session.state, session.messageA)
+      const keys = pairingKeys(shared)
+      const transcript = pairingTranscript(session.messageA, session.clientName, session.messageB, session.id)
+      const confirmB = hmac(sha256, keys.confirm, concatBytes(utf8('B'), transcript))
+      const sealed = await sealPairing(keys.seal, concatBytes(this.agentPublic, this.spki, this.certificate))
+      return { confirm_B: b64urlEncode(confirmB), sealed: b64urlEncode(sealed) }
+    }
+    throw new AgentHttpError(404, 'not found')
+  }
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
 
 const testIdentityKeys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
 const testIdentityPublic = new Uint8Array(await crypto.subtle.exportKey('raw', testIdentityKeys.publicKey))
@@ -583,6 +646,40 @@ test('websocket connect URLs carry no bearer ticket', async () => {
     assert.equal(getDebugLogs().some(line => line.includes('ticket=')), false)
   } finally {
     console.debug = previousDebug
+  }
+})
+
+
+test('a destroyed panel does not write the pairing session key after pairing resolves', async () => {
+  const backing = idbStores.get('identity')
+  const keyName = 'ws-session-key:c'
+  const previousKey = backing.get(keyName)
+  backing.delete(keyName)
+  const finishSeen = deferred()
+  const releaseFinish = deferred()
+  const agent = new RacePairingAgent('123456')
+  const endpoints = {
+    get: path => agent.get(path),
+    async post(path, body) {
+      if (path !== '/pair/v1/finish') return agent.post(path, body)
+      const response = agent.post(path, body)
+      finishSeen.resolve()
+      await releaseFinish.promise
+      return response
+    }
+  }
+  const { panel } = gatedPanel(async () => {}, endpoints, { paired: false })
+  try {
+    const finished = panel.finishPairing('123456')
+    await finishSeen.promise
+    panel.destroyed = true
+    releaseFinish.resolve()
+    await finished
+    assert.equal(backing.get(keyName), undefined, 'the abandoned pairing never starts writing its session key')
+    assert.equal(panel.pairingStore.get('c'), undefined)
+  } finally {
+    if (previousKey) backing.set(keyName, previousKey)
+    else backing.delete(keyName)
   }
 })
 
