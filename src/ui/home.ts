@@ -164,7 +164,7 @@ export class Home {
       out.push({
         group: 'Computers',
         label: c.name,
-        detail: `${c.host}:${c.port}`,
+        detail: endpoint(c),
         thumb: { src: thumbnails.get(c.id), bad: lastFailed(seen) },
         right: [shortSeen(seen)],
         run: () => this.cbs.onConnect(c)

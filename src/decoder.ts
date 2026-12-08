@@ -95,6 +95,7 @@ export class Decoder {
   private fps = 60
   private seenKeyframe = false
   private droppedBeforeKeyframe = 0
+  private keyframeRequested = false
 
   private frameCount = 0
   private fpsWindowStart = performance.now()
@@ -102,6 +103,7 @@ export class Decoder {
 
   public onFps: ((fps: number) => void) | null = null
   public onFirstFrame: (() => void) | null = null
+  public onKeyframeNeeded: (() => void) | null = null
   private firstFrameDrawn = false
 
   constructor(canvas: HTMLCanvasElement) {
@@ -157,8 +159,13 @@ export class Decoder {
     if (!this.seenKeyframe) {
       if (!isKey) {
         this.droppedBeforeKeyframe++
+        if (!this.keyframeRequested) {
+          this.keyframeRequested = true
+          this.onKeyframeNeeded?.()
+        }
         return
       }
+      this.keyframeRequested = false
       this.seenKeyframe = true
       if (this.droppedBeforeKeyframe > 0) {
         console.info(
@@ -215,6 +222,7 @@ export class Decoder {
     console.error('[decoder] error', e)
     this.configured = false
     this.seenKeyframe = false
+    this.keyframeRequested = false
     this.sps = null
     this.pps = null
     this.pendingBeforeConfig = []

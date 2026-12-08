@@ -2177,3 +2177,15 @@ dialog.closing::backdrop {
     animation: none !important;
   }
 }
+
+.relay-grid {
+  display: grid;
+  grid-template-columns: minmax(90px, max-content) 1fr;
+  gap: 8px 10px;
+  align-items: center;
+  padding: 10px 0;
+}
+
+.relay-grid .in {
+  min-width: 0;
+}

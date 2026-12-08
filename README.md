@@ -1,120 +1,189 @@
 # client
 
-Web viewer for [Distance](https://github.com/distancedesktop/agent) — connects to
-a Distance agent over an encrypted WebSocket transport, opportunistically
-upgrades to WebTransport, and decodes its H.264 stream in the browser.
+Browser viewer for [Distance](https://github.com/distancedesktop/agent),
+implementing the client side of **Distance Relay Protocol v1**. The client is
+vanilla TypeScript built with Vite: no Electron shell, framework, or
+relay-hosted application code is required.
 
-No Electron, no framework: vanilla TypeScript built with Vite.
+The v1 session protocol is `distance-e2e-v1` on every application transport.
+Pairing remains the only application authorization mechanism. The relay is used
+for discovery, signaling, WebRTC coordination, and optional forwarding; it does
+not receive pairing keys, plaintext input, plaintext control messages, or video
+plaintext.
 
 ## Usage
 
 ```bash
 npm install
-npm run dev      # dev server on :5173
-npm run build    # static bundle in dist/
+npm run dev        # dev server on :5173
+npm run build      # static bundle in dist/
+npm run typecheck  # TypeScript without emit
+npm test           # Node protocol and regression tests
 ```
 
-Serve `dist/` from any static host. WebCrypto requires a secure context, so use
-`https://` or `localhost`; a desktop shell can provide that context without a
-public HTTPS deployment. An HTTPS-hosted client cannot use plaintext HTTP/WS to
-a non-loopback self-signed agent because browsers enforce mixed-content rules;
-that deployment needs a CA-trusted agent certificate. An HTTP-served or desktop
-client can use the plaintext pairing-key-encrypted transport.
+Serve `dist/` from a static host controlled independently of the relay. This
+supply-chain boundary is required for the relay trust model: a relay-hosted
+browser client could modify the end-to-end encryption code. WebCrypto requires a
+secure context (`https://` or `localhost`).
 
-Add a connection with only the agent's host or IP. The WebTransport upgrade
-port defaults to `52020`; plaintext pairing and encrypted WebSocket use `52021`
-for self-signed agents, while trusted agents use HTTPS/WSS on `52022`.
+## Relay mode
 
-On the first connect the client asks for the six-digit code printed by
-`distance-agent pair`. The code is the password for a SPAKE2 exchange and is
-never sent directly or stored. Pairing stores the agent's Ed25519 public key
-and pinned certificate hash; the client's long-term Ed25519 private key is a
-non-extractable WebCrypto key in IndexedDB. Pairing also derives a session key,
-stored as a non-extractable HKDF key, which encrypts and authenticates the
-WebSocket transport with per-session AES-256-GCM keys.
+Open **Settings** and enter:
 
-The client connects first with `ws://` for a self-signed agent or `wss://` for a
-CA-trusted agent. The agent's encrypted handshake response carries a single-use
-WebTransport ticket, its URL and (for a self-signed cert) its certificate pin.
-If browser WebTransport and UDP are available the client upgrades and then
-retires the WebSocket; otherwise it keeps using the encrypted WebSocket. If the
-agent does not recognize the device or its pairing key, the client shows **Pair
-again**. Viewer tokens saved by older clients are scrubbed from local storage on
-the next load.
+- relay base URL, for example `https://relay.example`;
+- a relay access token issued by the deployment.
 
-Once connected, the client streams the agent's first display straight away;
-the toolbar's display picker switches displays, and the ⋯ menu holds input
-toggles, shortcuts, stats and per-session settings. Frame rate and bitrate are
-only sent with `start`, so changing them restarts the stream. **Settings** (the
-gear on the home screen) are defaults for new sessions, kept in this browser's
-local storage. Audio, microphone, clipboard, gamepad and decoder choices are
-stored for later but marked as not supported yet: the agent protocol has no
-messages for them.
+The client calls `GET /v1/hosts` with `Authorization: Bearer <token>` and uses
+the returned list only as a reachability/discovery statement. When adding a
+computer, choose **Relay** and select an online host. The host list never
+authorizes access by itself.
 
-## Pairing protocol notes and browser limits
+First-connect pairing uses the same six-digit SPAKE2 exchange as direct pairing,
+but the client posts the opaque pairing bodies to:
 
-The implementation uses RFC 9382 SPAKE2 points for edwards25519. Its concrete
-interoperability choices are the agent's final protocol deviations: the
-password scalar is SHA-512 of `distance-pair-v1-password`, a zero byte and the
-ASCII digits, interpreted little-endian and reduced modulo the group order;
-the transcript is the exact length-prefixed sequence documented in
-`src/pairing/spake2.ts`; sealed boxes are `nonce || ciphertext || tag`; and
-the compressed shared point is the HKDF input. `testdata/pairing_vectors.json`
-is the same vector committed by the agent, and the tiny
-Go/filippo.io-edwards25519 reference in `testdata/spake2-reference` pin these
-details. Pairing seals the agent's SPKI and whole-certificate hashes into the
-paired metadata and derives the `session` HKDF key used for the WebSocket
-transport. The pinned certificate hash is the WebTransport pin for a
-self-signed agent; a CA-trusted agent omits the pin and relies on normal browser
-certificate verification.
+```text
+POST /v1/hosts/{host_id}/pair/v1/start
+POST /v1/hosts/{host_id}/pair/v1/finish
+```
 
-Two parts of the ideal pairing design cannot be implemented literally by a
-pure-browser client: `fetch` cannot disable certificate verification for a
-self-signed HTTPS request, and WebTransport `serverCertificateHashes` pins the
-hash of the whole certificate rather than only its SPKI. The client therefore
-keeps the protocol SPKI hash and the browser-consumed certificate hash as
-distinct values. For self-signed agents it pairs over plaintext HTTP and
-protects the subsequent WebSocket with the pairing-derived session key; this is
-available only where mixed-content rules permit plaintext connections (an
-HTTP-served client, localhost development or a desktop runtime). HTTPS-hosted
-browser clients need a CA-trusted agent.
+The relay proxies those bodies without needing to understand them. The six-digit
+code itself is never transmitted or stored.
 
-## Protocol
+For an already paired relay host, the client opens authenticated WSS signaling
+at `/v1/signal`, sends the first-message `auth`, waits for `auth-ok`, sends a
+`connect` intent, and races candidates in the array order returned by the relay.
+It uses the first two unattempted candidates concurrently, honors
+`budgets_ms` (`ws` also covers `wss`), reports `transport`, `e2e-auth`, and
+`forbidden` failures with `failure-report`, temporarily suppresses repeatedly
+failing candidates, and sends `connect-complete` only after:
 
-Control messages are newline-delimited JSON on the logical control channel. On
-WebTransport that channel is one bidirectional stream; on WebSocket each JSON
-message is an encrypted binary control frame. See `src/types.ts` for the message
-shapes, which track the agent's `src/session.go`.
+1. the transport and channels are ready;
+2. the `distance-e2e-v1` handshake and mutual key confirmation complete; and
+3. the agent acknowledges the first application control message,
+   `select-attempt`, with `selected`.
 
-Video uses framed records on server-initiated unidirectional streams, or as the
-payload of encrypted WebSocket video frames before a WebTransport upgrade:
+A lost selection acknowledgement is ambiguous, so the client closes that attempt
+and starts a fresh connect intent rather than selecting a sibling under the old
+`client_session_id`. Relayed WT and WSS tokens are sent only in the in-band
+`relay-auth` routing prelude, never in URLs or browser headers. User-initiated
+closure sends `session-close` when signaling is still available.
+
+A relay connection can include an optional direct LAN fallback address in the
+computer dialog. If relay setup is unavailable and the device was already
+paired, the client can connect directly on that LAN endpoint. Direct fallback
+still reruns the full v1 end-to-end handshake; there is no plaintext or
+ticket-only downgrade path.
+
+## Direct/LAN mode
+
+Choose **Direct / LAN** and enter the agent address. Direct operation remains
+supported for previously paired agents when no relay is configured or the relay
+is unreachable. The client races direct WebTransport (`https://host:52020/wt`)
+against the direct WebSocket endpoint when both are available:
+
+- self-signed/pinning agents use plaintext HTTP pairing and `ws://` on `52021`,
+  with all application data protected by `distance-e2e-v1`;
+- CA-trusted agents use HTTPS/WSS on `52022`;
+- the self-signed WebTransport certificate hash learned during pairing is used
+  only for browser `serverCertificateHashes` availability, not as the
+  end-to-end trust root.
+
+An HTTPS-hosted browser client cannot open plaintext `ws://` to a non-loopback
+agent because browsers enforce mixed-content rules. Use a CA-trusted agent
+certificate, an HTTPS relay path, localhost development, or a desktop runtime in
+that deployment.
+
+## `distance-e2e-v1`
+
+Every candidate performs the v1 handshake before application traffic:
+
+- plaintext `client-hello` and `server-hello` JSON;
+- fresh per-attempt X25519 keys, with low-order/all-zero results rejected;
+- transcript hash over the exact framed hello payload bytes;
+- HKDF-SHA-256 over `x25519_shared || pairing_session_key`, using the
+  transcript hash as salt;
+- separate AES-256-GCM lane keys for client-to-agent control,
+  agent-to-client control, and agent-to-client video;
+- nonces `u32be lane_id || u64be counter` and the specified associated-data
+  string;
+- encrypted `client-auth` and `server-auth` Ed25519 transcript signatures
+  before any application data;
+- exact-next counters on reliable lanes and a sliding replay window on
+  unreliable WebRTC video;
+- kind-4 end-of-lane records and lane counter/block limits.
+
+WT control uses u32be-framed messages on one client-initiated bidirectional
+stream. WT video uses agent-initiated unidirectional streams. WS/WSS handshake
+messages are text messages and encrypted records are binary messages sharing one
+socket. WebRTC uses negotiated data channels `control` (id 0, ordered/reliable)
+and `video` (id 1, unordered/`maxRetransmits: 0`); video uses the specified
+≤1024-byte fragment format, rejects declared access units over 4 MiB, discards
+incomplete frames safely, reassembles complete records for WebCodecs, and sends
+`request-keyframe` when the decoder is waiting for a keyframe.
+
+## Pairing storage and a browser limitation
+
+The pairing exchange stores the agent's Ed25519 public key and certificate pin
+as public metadata. The client's long-term Ed25519 private identity key remains
+a non-extractable WebCrypto key in IndexedDB.
+
+`distance-e2e-v1` intentionally concatenates raw secrets as
+`x25519_shared || pairing_session_key` before HKDF extraction. WebCrypto cannot
+concatenate additional input key material in front of the internal bytes of a
+non-extractable HKDF `CryptoKey`. A conforming pure-browser client therefore
+cannot use the older non-extractable pairing-session key object for this
+construction. The v1 client deliberately stores the raw 32-byte pairing session
+key in IndexedDB/private browser storage instead. This is a browser-platform
+limitation of the specified key schedule, not a different HKDF construction.
+The raw key never enters localStorage and the in-memory caller copy is erased
+after pairing and after each connect attempt.
+
+Pairings created before this storage format contain only the old
+non-extractable HKDF key and cannot be migrated without breaking the specified
+construction. They are rejected and the user is asked to pair again.
+
+## Application/video protocol
+
+After authentication, kind-1 control records carry exactly one complete JSON
+object: `displays`, `start`, `stop`, `stream-ended`, input events, errors, and
+session-setup messages such as `select-attempt`/`selected`.
+
+Reliable video lanes carry the existing complete access-unit record:
 
 | Bytes | Description |
 |-------|-------------|
-| 1 | Flags; bit 0 marks an IDR/keyframe |
-| 8 | Timestamp in milliseconds since stream start, unsigned big-endian |
-| 4 | Payload length in bytes, unsigned big-endian |
-| N | One complete H.264 access unit in Annex B format |
+| 1 | flags; bit 0 marks an IDR/keyframe |
+| 8 | timestamp in milliseconds since stream start, unsigned big-endian |
+| 4 | payload length in bytes, unsigned big-endian |
+| N | one complete H.264 access unit in Annex B format |
 
-Reads may split a record or contain several records. The client assembles each
-record before decoding its payload as one frame, using the IDR flag and converting
-the timestamp to WebCodecs microseconds. Payloads must be between 1 byte and
-64 MiB in size. Malformed SPS parameter sets are discarded
-without stopping reception.
+The client assembles each record before converting Annex B to AVCC for
+WebCodecs. Streams can be joined mid-GOP; pre-keyframe access units are dropped
+and a keyframe request is sent when possible.
 
-Run the record-parser and decoder regression tests with Node 24+:
+## Tests
+
+The Node test suite includes machine-checkable v1 handshake/record coverage:
+key derivation, nonce construction, a control record, a video record, reordered
+unreliable video fragments and replay rejection, stream framing, low-order
+X25519 rejection, wrong-transcript authentication failure, WebRTC fragment
+reassembly, relay pairing proxy behavior, candidate-plan ordering/budgets,
+candidate suppression, and raw session-key migration behavior.
+
+Run all tests with Node 24+:
 
 ```bash
-node --test tests/video.test.mjs
+node --test tests/*.test.mjs
 ```
 
 ## Requirements
 
-A browser with WebCrypto and WebCodecs. WebTransport is optional but preferred
-when available:
+A browser with WebCrypto, Ed25519 WebCrypto support, and WebCodecs.
+WebTransport and WebRTC are optional candidate transports; WS/WSS remains the
+baseline fallback.
 
 | Browser | Notes |
 |---------|-------|
-| Chrome / Edge | WebTransport 97+; encrypted WebSocket fallback works without it |
-| Firefox | WebTransport 114+; encrypted WebSocket fallback works without it |
-| Safari | WebTransport 26.4+; encrypted WebSocket fallback works without it |
+| Chrome / Edge | WebTransport, WebRTC, WebCodecs |
+| Firefox | WebTransport 114+, WebRTC, WebCodecs |
+| Safari | WebTransport 26.4+, WebRTC, WebCodecs |

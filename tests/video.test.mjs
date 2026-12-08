@@ -81,8 +81,8 @@ const testIdentity = {
   deviceId: deviceIdForPublicKey(testIdentityPublic)
 }
 
-const testSessionKey = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(3), 'HKDF', false, ['deriveKey'])
-idbStores.set('identity', new Map([['ws-session-key:c', testSessionKey]]))
+const testSessionKey = new Uint8Array(32).fill(3)
+idbStores.set('identity', new Map([['ws-session-key:c', { kind: 'distance-e2e-session-key-v1', bytes: testSessionKey }]]))
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -318,66 +318,18 @@ test('pasted endpoints split bracketed IPv6 and hostname ports', () => {
 test('transport close is harmless when empty, active or already closed', async () => {
   const t = new Transport()
   assert.doesNotThrow(() => t.close())
-  for (const fail of [false, true]) {
-    let writerCloses = 0
-    let sessionCloses = 0
-    t.ctrlWriter = {
-      close() {
-        writerCloses++
-        return fail ? Promise.reject(new Error('The session is closed')) : Promise.resolve()
-      }
+  let closes = 0
+  t.activeConnection = {
+    close() {
+      closes++
+      if (closes === 1) throw new Error('already closed')
     }
-    t.wt = {
-      close() {
-        sessionCloses++
-        if (fail) throw new Error('The session is closed')
-      }
-    }
-    assert.doesNotThrow(() => t.close())
-    assert.doesNotThrow(() => t.close())
-    assert.equal(t.connected, false)
-    assert.equal(writerCloses, 1)
-    assert.equal(sessionCloses, 1)
-    await new Promise(resolve => setImmediate(resolve))
   }
-})
-
-test('transport.closed rejection and close during its notification do not leak rejections', async () => {
-  const previousWT = globalThis.WebTransport
-  let rejectClosed
-  globalThis.WebTransport = class {
-    ready = Promise.resolve()
-    closed = new Promise((_, reject) => { rejectClosed = reject })
-    async createBidirectionalStream() {
-      return {
-        writable: { getWriter: () => ({ close: () => Promise.reject(new Error('The session is closed')) }) },
-        readable: { getReader: () => ({ read: () => new Promise(() => {}) }) }
-      }
-    }
-    get incomingUnidirectionalStreams() {
-      return { getReader: () => ({ read: () => new Promise(() => {}) }) }
-    }
-    close() { throw new Error('The session is closed') }
-  }
-  const t = new Transport()
-  let notifications = 0
-  t.onMessage(() => {
-    notifications++
-    t.close()
-    throw new Error('The session is closed')
-  })
-  try {
-    assert.equal(await t.tryWebTransportUpgrade('https://localhost:52020/wt', ''), true)
-    t.active = 'wt'
-    rejectClosed(new Error('The session is closed'))
-    await new Promise(resolve => setImmediate(resolve))
-    assert.equal(notifications, 1)
-    assert.equal(t.connected, false)
-  } finally {
-    t.close()
-    if (previousWT === undefined) delete globalThis.WebTransport
-    else globalThis.WebTransport = previousWT
-  }
+  assert.doesNotThrow(() => t.close())
+  assert.doesNotThrow(() => t.close())
+  assert.equal(t.connected, false)
+  assert.equal(closes, 1)
+  await new Promise(resolve => setImmediate(resolve))
 })
 
 // Just enough DOM for StreamPanel's session controls.
@@ -541,7 +493,7 @@ const tick = async () => {
 
 test('pairing gate: an unpaired host prompts before any network connect', async () => {
   const urls = []
-  const { panel, statuses } = gatedPanel(async ({ url }) => urls.push(url), authEndpoints(), { paired: false })
+  const { panel, statuses } = gatedPanel(async opts => urls.push(opts.direct.wsUrl), authEndpoints(), { paired: false })
   await panel.connect()
   assert.deepEqual(statuses, ['pairing'])
   assert.equal(urls.length, 0)
@@ -578,9 +530,9 @@ test('websocket connect: first failure is not a pairing prompt; reconnects use t
   const urls = []
   const keys = []
   let refuse = false
-  const { panel, statuses } = gatedPanel(async ({ url, sessionKey }) => {
-    urls.push(url)
-    keys.push(sessionKey)
+  const { panel, statuses } = gatedPanel(async opts => {
+    urls.push(opts.direct.wsUrl)
+    keys.push(opts.sessionKey.slice())
     if (refuse) throw new Error('Opening handshake failed.')
   })
   try {
@@ -588,7 +540,7 @@ test('websocket connect: first failure is not a pairing prompt; reconnects use t
     assert.equal(statuses.at(-1), 'connected')
     assert.equal(urls[0], 'ws://desk.local:52021/ws')
     assert.equal(new URL(urls[0]).searchParams.has('ticket'), false)
-    assert.equal(keys[0], testSessionKey)
+    assert.deepEqual(keys[0], testSessionKey)
 
     refuse = true
     panel.handleMessage({ type: 'transport-closed' })
@@ -604,7 +556,7 @@ test('websocket connect: first failure is not a pairing prompt; reconnects use t
     }
     assert.equal(statuses.at(-1), 'connected')
     assert.ok(urls.length >= 2, 'each reconnect opens a fresh WebSocket')
-    assert.ok(keys.every(k => k === testSessionKey), 'reconnects reuse the stored non-extractable pairing key')
+    assert.ok(keys.every(k => Buffer.compare(Buffer.from(k), Buffer.from(testSessionKey)) === 0), 'reconnects reuse the stored pairing session key')
     assert.ok(!statuses.includes('pairing'), 'reconnects never ask for the pairing code again')
   } finally {
     console.debug = previousDebug
@@ -617,8 +569,9 @@ test('websocket connect URLs carry no bearer ticket', async () => {
   const previousDebug = console.debug
   console.debug = () => {}
   const urls = []
-  const { panel } = gatedPanel(async ({ url }) => {
-    urls.push(url)
+  const { panel } = gatedPanel(async opts => {
+    urls.push(opts.direct.wsUrl)
+    const url = opts.direct.wsUrl
     throw new SyntaxError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`)
   })
   try {

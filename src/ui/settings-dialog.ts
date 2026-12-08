@@ -1,6 +1,7 @@
 import { el } from '../util'
 import { DEFAULTS, loadSettings, saveSettings, type Settings } from '../settings'
 import { closeDialog, select, toggle, uid } from './controls'
+import { loadRelayConfig, saveRelayConfig } from '../relay'
 
 type Key = keyof Settings
 type Row = [label: string, key: Key, hint?: string]
@@ -67,11 +68,35 @@ export class SettingsDialog {
       this.render()
       this.dialog.querySelector<HTMLElement>('.btn.ghost')?.focus()
     })
+    const relay = loadRelayConfig()
+    const relayUrl = el('input', { type: 'url', class: 'in mono', value: relay.baseUrl, placeholder: 'https://relay.example', autocomplete: 'off', spellcheck: 'false' })
+    const relayToken = el('input', { type: 'password', class: 'in mono', value: relay.accessToken, placeholder: 'access token', autocomplete: 'off', spellcheck: 'false' })
+    const relayError = el('p', { class: 'field-error', role: 'alert' })
+    const saveRelay = () => {
+      try {
+        saveRelayConfig({ baseUrl: relayUrl.value, accessToken: relayToken.value })
+        relayError.textContent = ''
+      } catch (err) {
+        relayError.textContent = err instanceof Error ? err.message : 'Invalid relay URL'
+      }
+    }
+    relayUrl.addEventListener('change', saveRelay)
+    relayToken.addEventListener('change', saveRelay)
+    const relaySection = el('section', { class: 'relay-settings' }, [
+      el('h3', { text: 'Relay' }),
+      el('div', { class: 'group relay-grid' }, [
+        el('label', { class: 'set-label', text: 'Base URL' }), relayUrl,
+        el('label', { class: 'set-label', text: 'Access token' }), relayToken
+      ]),
+      relayError,
+      el('p', { class: 'hint', text: 'The relay must use HTTPS. The token is stored in this browser and never sent in candidate URLs.' })
+    ])
     this.dialog.replaceChildren(el('div', { class: 'panel' }, [
       el('header', {}, [
         el('h2', { id: 'settings-title', text: 'Settings' }),
         el('p', { class: 'hint', text: 'Defaults for new sessions in this browser' })
       ]),
+      relaySection,
       el('div', { class: 'cols' }, COLUMNS.map(groups => el('div', { class: 'col' }, groups.map(([name, rows, note]) => {
         const head = el('h3', { id: uid('grp') }, [name, ...(note ? [el('span', { class: 'soon', text: note })] : [])])
         return el('section', { 'aria-labelledby': head.id }, [head, el('div', { class: 'group' }, rows.map(r => this.row(...r)))])
