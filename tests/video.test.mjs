@@ -941,3 +941,79 @@ test('displays are numbered and laid out by position', () => {
   const mirrored = layoutDisplays([d1, { ...d2, x: 0, y: 0 }], 420, 138)
   assert.equal(mirrored.tiles[1].top, 0, 'overlapping displays fall back to a row')
 })
+
+test('WebRTC remote ICE received before the answer is queued and applied afterward', async () => {
+  const { WebRTCV1Connection } = await import('../src/transport.ts')
+  const previousPC = globalThis.RTCPeerConnection
+  const listeners = []
+  const sent = []
+  const pcs = []
+  class FakeDataChannel {
+    constructor(label) {
+      this.label = label
+      this.readyState = 'connecting'
+      this.listeners = new Map()
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    emit(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event) }
+    send() {}
+    close() {
+      this.readyState = 'closed'
+      queueMicrotask(() => this.emit('close'))
+    }
+  }
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.sctp = { maxMessageSize: 65536 }
+      this.channels = new Map()
+      this.ice = []
+      pcs.push(this)
+    }
+    createDataChannel(label) {
+      const channel = new FakeDataChannel(label)
+      this.channels.set(label, channel)
+      return channel
+    }
+    async createOffer() { return { sdp: 'offer-sdp' } }
+    async setLocalDescription() {}
+    async setRemoteDescription(description) { this.remoteDescription = description }
+    async addIceCandidate(init) {
+      if (!this.remoteDescription) throw new Error('remote description is not installed')
+      this.ice.push(init)
+    }
+    close() { for (const channel of this.channels.values()) channel.close() }
+  }
+  const signaling = {
+    onMessage(fn) { listeners.push(fn); return () => listeners.splice(listeners.indexOf(fn), 1) },
+    send(msg) { sent.push(msg) },
+    emit(msg) { for (const fn of [...listeners]) fn(msg) }
+  }
+  globalThis.RTCPeerConnection = FakeRTCPeerConnection
+  try {
+    const conn = new WebRTCV1Connection({ attempt_id: 'attempt_rtc', path: 'wrtc', transport: 'wrtc', ice_servers: [] }, signaling, 'rs_1', 'attempt_rtc')
+    const params = {
+      hostId: 'host_1', clientSessionId: 'cs_1', attemptId: 'attempt_rtc', deviceId: 'device',
+      identity: {}, sessionKey: new Uint8Array(32), agent: { deviceId: 'agent', publicKey: new Uint8Array(32) }
+    }
+    const connect = conn.connect(params)
+    connect.catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(sent.some(msg => msg.type === 'rtc-offer'), true)
+    signaling.emit({
+      type: 'rtc-ice', relay_session_id: 'rs_1', attempt_id: 'attempt_rtc',
+      candidate: 'candidate:1 1 udp 2130706431 192.0.2.1 3478 typ host', sdpMid: '0', sdpMLineIndex: 0
+    })
+    assert.equal(pcs[0].ice.length, 0, 'ICE must not be applied before the remote answer')
+    signaling.emit({ type: 'rtc-answer', relay_session_id: 'rs_1', attempt_id: 'attempt_rtc', sdp: 'answer-sdp' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(pcs[0].ice.length, 1)
+    assert.equal(pcs[0].ice[0].sdpMid, '0')
+    conn.close()
+    await assert.rejects(connect)
+  } finally {
+    globalThis.RTCPeerConnection = previousPC
+  }
+})

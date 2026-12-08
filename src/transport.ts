@@ -615,7 +615,7 @@ class RTCChannelQueue {
   }
 }
 
-class WebRTCV1Connection extends BaseConnection {
+export class WebRTCV1Connection extends BaseConnection {
   readonly transport = 'wrtc'
   readonly path = 'wrtc'
   private pc: RTCPeerConnection | null = null
@@ -626,6 +626,8 @@ class WebRTCV1Connection extends BaseConnection {
   private reassembler = new VideoFragmentReassembler()
   private unsubscribeSignal: (() => void) | null = null
   private reading = false
+  private remoteAnswerSet = false
+  private pendingRemoteIce: Array<RTCIceCandidateInit | null> = []
 
   private candidate: Candidate
   private signaling: RelaySignaling
@@ -667,7 +669,7 @@ class WebRTCV1Connection extends BaseConnection {
         sdpMLineIndex: typeof msg.sdpMLineIndex === 'number' ? msg.sdpMLineIndex : undefined,
         usernameFragment: typeof msg.usernameFragment === 'string' ? msg.usernameFragment : undefined
       }
-      void this.pc.addIceCandidate(candidateText ? init : null).catch(err => console.warn('[transport] bad remote ICE candidate', err))
+      this.addRemoteIce(candidateText ? init : null)
     })
 
     const offer = await pc.createOffer()
@@ -700,9 +702,31 @@ class WebRTCV1Connection extends BaseConnection {
         }
         if (msg.type !== 'rtc-answer' || typeof msg.sdp !== 'string' || !this.pc) return
         off()
-        this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).then(() => resolve(), reject)
+        this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp }).then(() => {
+          this.remoteAnswerSet = true
+          this.flushRemoteIce()
+          resolve()
+        }, reject)
       })
     })
+  }
+
+  private addRemoteIce(init: RTCIceCandidateInit | null): void {
+    const pc = this.pc
+    if (!pc) return
+    if (!this.remoteAnswerSet) {
+      this.pendingRemoteIce.push(init)
+      return
+    }
+    void pc.addIceCandidate(init).catch(err => console.warn('[transport] bad remote ICE candidate', err))
+  }
+
+  private flushRemoteIce(): void {
+    const pc = this.pc
+    if (!pc) return
+    for (const init of this.pendingRemoteIce.splice(0)) {
+      void pc.addIceCandidate(init).catch(err => console.warn('[transport] bad remote ICE candidate', err))
+    }
   }
 
   private async waitOpen(queue: RTCChannelQueue, name: string): Promise<void> {
