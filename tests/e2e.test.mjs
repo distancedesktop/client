@@ -250,3 +250,23 @@ test('WebRTC fragment reassembly handles reordering and reconstructs one video r
     r.push(bad, 102)
   })
 })
+
+test('unreliable replay window stays bounded and expires positions behind the window', async () => {
+  const { ReplayWindow, E2EReplayError } = await import('../src/e2e.ts')
+  const window = new ReplayWindow(4)
+  for (let counter = 0n; counter <= 10n; counter++) window.mark(counter)
+  assert.equal(window.wouldAccept(10n), false, 'the newest position is already seen')
+  assert.equal(window.wouldAccept(6n), false, 'positions behind the window expire')
+  assert.equal(window.bitmap.toString(2).length <= 4, true, 'the bitmap does not grow with session length')
+  const sparse = new ReplayWindow(4)
+  sparse.mark(0n)
+  sparse.mark(4n)
+  assert.equal(sparse.wouldAccept(1n), true, 'an in-window gap is still acceptable')
+  assert.equal(sparse.wouldAccept(0n), false, 'an in-window duplicate is rejected')
+
+  const { keys, session } = await fixture()
+  const fragmentPayload = concatBytes(new Uint8Array([KIND_VIDEO_FRAGMENT]), new Uint8Array(21).fill(1))
+  const envelope = await encryptRaw(keys.videoA2C, LANE_VIDEO, 0, fragmentPayload)
+  await session.decryptVideo(envelope, true)
+  await assert.rejects(session.decryptVideo(envelope, true), E2EReplayError)
+})

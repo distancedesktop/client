@@ -27,6 +27,7 @@ const VIDEO_A2C_INFO = 'distance-e2e-v1/video/agent-to-client'
 export class E2EError extends Error {}
 export class E2EVersionError extends E2EError {}
 export class E2EAuthenticationError extends E2EError {}
+export class E2EReplayError extends E2EAuthenticationError {}
 
 export interface ClientHelloFields {
   deviceId: string
@@ -249,12 +250,14 @@ export async function establishClientE2E(
   return { session, transcriptHash: transcript, serverHello: server }
 }
 
-class ReplayWindow {
+export class ReplayWindow {
   private highest = -1n
   private bitmap = 0n
   private size: number
+  private maskValue: bigint
   constructor(size = 2048) {
     this.size = size
+    this.maskValue = (1n << BigInt(size)) - 1n
   }
 
   wouldAccept(counter: bigint): boolean {
@@ -273,12 +276,12 @@ class ReplayWindow {
     }
     if (counter > this.highest) {
       const diff = counter - this.highest
-      this.bitmap = diff >= BigInt(this.size) ? 1n : ((this.bitmap << diff) | 1n)
+      this.bitmap = (diff >= BigInt(this.size) ? 1n : ((this.bitmap << diff) | 1n)) & this.maskValue
       this.highest = counter
       return
     }
     const diff = this.highest - counter
-    this.bitmap |= 1n << diff
+    this.bitmap = (this.bitmap | (1n << diff)) & this.maskValue
   }
 }
 
@@ -401,7 +404,7 @@ export class E2ESession {
     if (preliminaryLane !== LANE_VIDEO) throw new E2EError('video envelope has wrong lane')
     const counter = envelope.length >= 12 ? new DataView(envelope.buffer, envelope.byteOffset, 12).getBigUint64(4, false) : -1n
     if (unreliable) {
-      if (!this.videoReplay.wouldAccept(counter)) throw new E2EAuthenticationError('replayed or expired video record')
+      if (!this.videoReplay.wouldAccept(counter)) throw new E2EReplayError('replayed or expired video record')
     } else if (counter !== this.recvVideoCounter) {
       throw new E2EAuthenticationError('video record counter mismatch')
     }

@@ -4,6 +4,7 @@ import { VideoFragmentReassembler } from './video-fragment'
 import {
   E2EAuthenticationError,
   E2EError,
+  E2EReplayError,
   KIND_CONTROL,
   KIND_END,
   LANE_CONTROL,
@@ -769,7 +770,17 @@ class WebRTCV1Connection extends BaseConnection {
         const item = await this.videoQueue!.read()
         if (item.closed) throw new Error('video channel closed')
         if (!item.binary) continue
-        const rec = await this.e2e!.decryptVideo(item.binary, true)
+        let rec
+        try {
+          rec = await this.e2e!.decryptVideo(item.binary, true)
+        } catch (err) {
+          // Unordered unreliable delivery can legitimately present a duplicate
+          // or a fragment that has fallen behind the replay window. Rejection
+          // means dropping that record, not terminating an otherwise healthy
+          // video channel.
+          if (err instanceof E2EReplayError) continue
+          throw err
+        }
         if (rec.kind === KIND_END) continue
         this.noteBytes(rec.payload.length)
         for (const frame of this.reassembler.push(rec.payload)) this.videoHandler?.(frame)
