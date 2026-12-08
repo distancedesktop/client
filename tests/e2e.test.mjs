@@ -159,6 +159,44 @@ test('reordered unreliable video fragments are accepted and replay is rejected',
   await assert.rejects(session.decryptVideo(one, true), E2EAuthenticationError)
 })
 
+test('direct client with empty host_id accepts an enrolled agent host_id', async () => {
+  const directFields = { ...fields, hostId: '' }
+  const hello = createClientHello(directFields, randomQueue([clientX, clientNonce]))
+  const server = utf8(JSON.stringify({
+    type: 'server-hello',
+    version: 'distance-e2e-v1',
+    agent_device_id: deviceIdForPublicKey(agentPublic),
+    host_id: 'host_enrolled',
+    client_session_id: directFields.clientSessionId,
+    attempt_id: directFields.attemptId,
+    server_nonce: b64urlEncode(serverNonce),
+    x25519_server: b64urlEncode(x25519.getPublicKey(serverX))
+  }))
+  const established = await establishClientE2E(hello, directFields, server, pairingKey.slice(), {
+    deviceId: deviceIdForPublicKey(agentPublic),
+    publicKey: agentPublic
+  })
+  assert.equal(established.serverHello.hostId, 'host_enrolled')
+})
+
+test('relay client rejects a different host_id', async () => {
+  const hello = createClientHello(fields, randomQueue([clientX, clientNonce]))
+  const bad = utf8(JSON.stringify({
+    type: 'server-hello',
+    version: 'distance-e2e-v1',
+    agent_device_id: deviceIdForPublicKey(agentPublic),
+    host_id: 'host_other',
+    client_session_id: fields.clientSessionId,
+    attempt_id: fields.attemptId,
+    server_nonce: b64urlEncode(serverNonce),
+    x25519_server: b64urlEncode(x25519.getPublicKey(serverX))
+  }))
+  await assert.rejects(establishClientE2E(hello, fields, bad, pairingKey.slice(), {
+    deviceId: deviceIdForPublicKey(agentPublic),
+    publicKey: agentPublic
+  }), E2EAuthenticationError)
+})
+
 test('low-order X25519 public key is rejected before traffic keys are derived', async () => {
   const hello = createClientHello(fields, randomQueue([clientX, clientNonce]))
   const bad = utf8(JSON.stringify({

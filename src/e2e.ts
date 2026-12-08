@@ -204,7 +204,11 @@ export async function establishClientE2E(
   if (server.clientSessionId !== fields.clientSessionId || server.attemptId !== fields.attemptId) {
     throw new E2EAuthenticationError('server-hello does not match this attempt')
   }
-  if (server.hostId !== fields.hostId) throw new E2EAuthenticationError('server-hello host_id mismatch')
+  // Direct clients do not necessarily know whether a paired agent is enrolled
+  // with a relay. They send an empty host_id and accept the enrolled host_id
+  // returned by such an agent; relay-mediated clients know the expected relay
+  // host identity and must match it exactly.
+  if (fields.hostId && server.hostId !== fields.hostId) throw new E2EAuthenticationError('server-hello host_id mismatch')
   if (server.agentDeviceId !== agent.deviceId || deviceIdForPublicKey(agent.publicKey) !== server.agentDeviceId) {
     throw new E2EAuthenticationError('server device identity does not match the stored pairing')
   }
