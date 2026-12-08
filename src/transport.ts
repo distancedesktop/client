@@ -395,7 +395,7 @@ abstract class BaseConnection implements V1Connection {
   }
 }
 
-class WebSocketV1Connection extends BaseConnection {
+export class WebSocketV1Connection extends BaseConnection {
   readonly path: string
   readonly transport: 'ws' | 'wss'
   private ws: WebSocket | null = null
@@ -417,6 +417,10 @@ class WebSocketV1Connection extends BaseConnection {
     if (this.transport === 'ws' && location.protocol === 'https:') throw new Error('refusing mixed-content ws:// candidate')
     if (this.relayAuth && this.transport !== 'wss') throw new Error('refusing cleartext relayed WebSocket candidate')
     const opened = await openWebSocket(this.url, 5000)
+    if (this.closed) {
+      try { opened.ws.close() } catch { /* ignore */ }
+      throw new CandidateCancelledError()
+    }
     this.ws = opened.ws
     this.queue = opened.queue
     if (this.relayAuth) this.ws.send(JSON.stringify({ type: 'relay-auth', ...this.relayAuth }))

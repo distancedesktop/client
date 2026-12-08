@@ -60,3 +60,47 @@ test('an ambiguous selection blocks every queued sibling in that connect intent'
   await assert.rejects(second, /cancelled after a sibling won/)
   assert.deepEqual(calls, ['first'], 'no sibling selection is sent under an ambiguous client session')
 })
+
+test('a cancelled WebSocket candidate cannot continue handshaking if it opens late', async () => {
+  const { WebSocketV1Connection, CandidateCancelledError } = await import('../src/transport.ts')
+  const previousWS = globalThis.WebSocket
+  const previousLocation = globalThis.location
+  const instances = []
+  class FakeWebSocket {
+    static OPEN = 1
+    constructor(url) {
+      this.url = String(url)
+      this.readyState = 0
+      this.listeners = new Map()
+      this.sent = []
+      this.closeCalls = 0
+      instances.push(this)
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    emit(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event) }
+    send(data) { this.sent.push(data) }
+    close() {
+      this.closeCalls++
+      this.readyState = 3
+    }
+  }
+  globalThis.WebSocket = FakeWebSocket
+  globalThis.location = { protocol: 'http:' }
+  try {
+    const conn = new WebSocketV1Connection('ws://agent.example/ws', null, 'attempt_ws')
+    const connect = conn.connect({})
+    connect.catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 0))
+    conn.close()
+    instances[0].emit('open')
+    await assert.rejects(connect, CandidateCancelledError)
+    assert.equal(instances[0].closeCalls, 1)
+    assert.equal(instances[0].sent.length, 0, 'no relay-auth or client-hello is sent after cancellation')
+  } finally {
+    globalThis.WebSocket = previousWS
+    globalThis.location = previousLocation
+  }
+})
