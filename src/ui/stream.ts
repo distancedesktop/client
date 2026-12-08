@@ -1,5 +1,5 @@
 import type { ConnectionConfig, DisplayInfo, ControlMessage, InputMessage } from '../types'
-import { Transport, wsUrl, isValidFingerprint } from '../transport'
+import { Transport, wsUrl, wtUrl, isValidFingerprint } from '../transport'
 import { Decoder } from '../decoder'
 import { InputController } from '../input'
 import { el, debugLog, toast } from '../util'
@@ -8,6 +8,8 @@ import { loadIdentity, type IdentityKeyMaterial } from '../pairing/identity'
 import { AgentHttpError, FetchPairingEndpoints, defaultClientName, pairWithAgent } from '../pairing/protocol'
 import { LocalStoragePairingStore, type PairedAgent } from '../pairing/store'
 import { loadSessionKey, saveSessionKey } from '../pairing/session-key'
+import { b64urlDecode } from '../pairing/encoding'
+import { RelayPairingEndpoints, RelaySignaling, loadRelayConfig, relayConfigured } from '../relay'
 import { bitrateBps, loadSettings, type Settings, type StatsMode } from '../settings'
 import { StatsOverlay } from './stats'
 import { ConnectionHealth, poorMetric } from './health'
@@ -116,8 +118,9 @@ export class StreamPanel {
   private pairingShown = false
   private pairingBusy = false
   private gate: Gate = 'enter'
-  // Set once a ticket has completed a connect. Only then may a drop retry
-  // automatically; before that a failure is shown as a first-connect failure.
+  // Set once an end-to-end authenticated session has completed a connect. Only
+  // then may a drop retry automatically; before that a failure is shown as a
+  // first-connect failure.
   private authenticated = false
 
   private attempt = 0
@@ -168,6 +171,9 @@ export class StreamPanel {
     })
     this.decoder.onFps = (fps) => this.updateFps(fps)
     this.decoder.onFirstFrame = () => this.onFirstFrame()
+    this.decoder.onKeyframeNeeded = () => {
+      if (this.transport.connected) this.transport.requestKeyframe()
+    }
 
     this.menu = new SessionMenu(this)
     this.picker = new DisplayPicker(this)
@@ -450,7 +456,6 @@ export class StreamPanel {
   }
 
   // Connect-time pairing gate. The code is used only for the PAKE exchange;
-  // neither it nor the resulting ticket is ever saved with the host.
   private gatePanel(): HTMLElement {
     const { name, host, port } = this.config
     const id = `pairing-${this.config.id}`
@@ -546,7 +551,8 @@ export class StreamPanel {
   private async finishPairing(code: string): Promise<void> {
     try {
       this.identity ??= await loadIdentity()
-      const result = await pairWithAgent(this.agentEndpoints(), this.identity, code, defaultClientName())
+      const result = await pairWithAgent(this.pairingEndpoints(), this.identity, code, defaultClientName())
+      if (this.destroyed) return
       await saveSessionKey(this.config.id, result.sessionKey)
       if (this.destroyed) return
       this.paired = { ...result.pairing, sessionKeyVersion: 1 }
@@ -586,6 +592,13 @@ export class StreamPanel {
 
   private agentEndpoints(): FetchPairingEndpoints {
     return new FetchPairingEndpoints(this.config.host, this.apiPort(), !!this.config.trustedCert)
+  }
+
+  private pairingEndpoints(): FetchPairingEndpoints | RelayPairingEndpoints {
+    const relay = loadRelayConfig()
+    if (this.config.relayHostId && relayConfigured(relay)) return new RelayPairingEndpoints(relay, this.config.relayHostId)
+    if (this.config.relayHostId && !this.config.host) throw new Error('Configure the relay or add a direct LAN fallback address before pairing')
+    return this.agentEndpoints()
   }
 
   private pinCertificate(certificateSha256: string): void {
@@ -901,8 +914,8 @@ export class StreamPanel {
       if (!sessionKey || this.paired.sessionKeyVersion !== 1) {
         this.connecting = false
         this.transport.close()
-        this.lastError = 'This pairing predates encrypted WebSocket transport. Pair this device again.'
-        this.cbs.onError('Pair again: this pairing cannot encrypt the WebSocket transport')
+        this.lastError = 'This pairing predates distance-e2e-v1 raw session-key storage. Pair this device again.'
+        this.cbs.onError('Pair again: this pairing cannot construct the v1 end-to-end keys')
         this.cbs.onOutcome?.(false)
         this.askPairing('again')
         return
@@ -912,15 +925,30 @@ export class StreamPanel {
       this.pairingStore.set(this.config.id, this.paired)
       const secure = !!this.config.trustedCert
       const url = wsUrl(this.config.host, this.apiPort(), secure)
-      debugLog('Connecting to', url, secure ? '(trusted certificate)' : '(pairing-key encrypted)')
-      await this.transport.connect({
-        url,
-        deviceId: this.identity.deviceId,
-        sessionKey,
-        preferWebTransport: true,
-        webtransportHost: this.config.host,
-        webtransportPort: this.config.port
-      })
+      const direct = this.config.host ? {
+        wsUrl: url,
+        wtUrl: wtUrl(this.config.host, this.config.port),
+        wtCertHashes: secure ? [] : this.config.fingerprints
+      } : undefined
+      const relay = loadRelayConfig()
+      const useRelay = !!this.config.relayHostId && relayConfigured(relay)
+      if (this.config.relayHostId && !useRelay && !direct) throw new Error('Relay is not configured and no direct LAN fallback is saved')
+      debugLog('Connecting to', useRelay ? `relay host ${this.config.relayHostId}` : url, secure ? '(trusted certificate)' : '(distance-e2e-v1)')
+      try {
+        await this.transport.connect({
+          deviceId: this.identity.deviceId,
+          identity: this.identity,
+          sessionKey,
+          agent: {
+            deviceId: this.paired.agentDeviceId,
+            publicKey: b64urlDecode(this.paired.agentPublicKey)
+          },
+          direct,
+          relay: useRelay ? { signaling: new RelaySignaling(relay), hostId: this.config.relayHostId! } : undefined
+        })
+      } finally {
+        sessionKey.fill(0)
+      }
       this.connecting = false
       if (this.destroyed) {
         this.transport.close()
@@ -957,7 +985,7 @@ export class StreamPanel {
         this.askPairing('again')
         return
       }
-      const msg = `Connection failed: ${redactTicket(raw)}`
+      const msg = `Connection failed: ${raw}`
       debugLog(msg)
       if (this.authenticated) {
         this.scheduleReconnect(msg)
@@ -1212,11 +1240,6 @@ export class StreamPanel {
   }
 }
 
-// Browsers can echo the connect URL in an error (an invalid one, say); its
-// ticket query must reach neither the log nor the screen.
-function redactTicket(text: string): string {
-  return text.replace(/([?&]ticket=)[^&#\s'"]*/gi, '$1[redacted]')
-}
 
 function progress(): HTMLElement {
   return el('div', { class: 'progress', role: 'progressbar', 'aria-label': 'Working' })

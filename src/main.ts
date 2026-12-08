@@ -11,6 +11,7 @@ import { kbds, modKey } from './ui/controls'
 import { $, debugLog } from './util'
 import { LocalStoragePairingStore } from './pairing/store'
 import { deleteSessionKey } from './pairing/session-key'
+import { connectionEndpointChanged, resetPairingForRelayTargetChange } from './connection-update'
 
 const appEl = $('#app')
 const homeEl = $('#home')
@@ -32,12 +33,11 @@ const computerDialog = new ComputerDialog({
   onUpdate(config) {
     const conns = loadConnections()
     const prev = conns.find(c => c.id === config.id)
+    if (prev) void resetPairingForRelayTargetChange(prev, config)
     saveConnections(conns.map(c => c.id === config.id ? config : c))
     home.render()
     if (activeId !== config.id || !activePanel || !prev) return
-    const reconnect = prev.host !== config.host || prev.port !== config.port ||
-      !!prev.trustedCert !== !!config.trustedCert || (prev.authPort ?? 52022) !== (config.authPort ?? 52022) ||
-      prev.fingerprints.join() !== config.fingerprints.join()
+    const reconnect = connectionEndpointChanged(prev, config)
     // A new endpoint is a new session. Pairing remains bound to the agent's
     // device identity, so a legitimate host move does not require re-pairing.
     if (reconnect) openSession(config)

@@ -1,5 +1,5 @@
-// Control protocol shared with distancedesktop/agent (src/session.go).
-// All control messages are newline-delimited JSON on the bidirectional stream.
+// Control protocol shared with distancedesktop/agent. In relay protocol v1 every
+// message is one complete JSON object inside a distance-e2e-v1 control record.
 
 export interface ConnectionConfig {
   id: string
@@ -11,14 +11,17 @@ export interface ConnectionConfig {
   // value is distinct and is never usable as a WebTransport certificate pin.
   // Empty until pairing completes (or when trustedCert is set for proxies).
   fingerprints: string[]
-  // Pairing/auth and WebSocket TCP port. Self-signed agents use plaintext HTTP
-  // on 52021 with pairing-key session encryption; CA-trusted agents use HTTPS
+  // Pairing/API and WebSocket TCP port. Self-signed agents use plaintext HTTP/WS
+  // on 52021 with distance-e2e-v1 encryption; CA-trusted agents use HTTPS/WSS
   // on 52022. WebTransport itself remains on `port` (UDP 52020 by default).
   authPort?: number
   // Agent is behind a reverse proxy or serves a publicly trusted cert
   // (agent run with --cert/--key). Trusted certs use HTTPS/WSS; self-signed
   // agents use plaintext HTTP/WS plus pairing-key session encryption.
   trustedCert?: boolean
+  // Relay-mediated host identity when this computer is selected from a relay
+  // host list. `host` remains an optional direct/LAN fallback endpoint.
+  relayHostId?: string
 }
 
 export interface DisplayInfo {

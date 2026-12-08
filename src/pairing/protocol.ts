@@ -1,9 +1,8 @@
-import { ed25519 } from '@noble/curves/ed25519'
 import { hkdf } from '@noble/hashes/hkdf'
 import { hmac } from '@noble/hashes/hmac'
 import { sha256 } from '@noble/hashes/sha256'
-import { b64urlDecode, b64urlEncode, bufferBytes, bytesToHex, concatBytes, equalBytes, hexToBytes, utf8 } from './encoding'
-import { deviceIdForPublicKey, signIdentity, type IdentityKeyMaterial } from './identity'
+import { b64urlDecode, b64urlEncode, bufferBytes, bytesToHex, concatBytes, equalBytes, utf8 } from './encoding'
+import { deviceIdForPublicKey, type IdentityKeyMaterial } from './identity'
 import type { PairedAgent } from './store'
 import { finishSpake2, pairingTranscript, startSpake2 } from './spake2'
 
@@ -15,7 +14,6 @@ export class AgentHttpError extends Error {
   }
 }
 
-export class AgentAuthenticationError extends Error {}
 
 export interface PairingEndpoints {
   post(path: string, body: unknown): Promise<unknown>
@@ -28,19 +26,12 @@ export interface RandomSource {
 
 export interface PairingResult {
   pairing: PairedAgent
-  // Raw bytes are returned only so the caller can import them as a
-  // non-extractable WebCrypto key and then zero this copy.
+  // Raw bytes are returned only so the caller can store the v1 pairing
+  // session key and then zero this copy.
   sessionKey: Uint8Array
 }
 
-export interface AuthResult {
-  ticket: string
-  spkiSha256: string
-  certificateSha256: string
-}
-
 const PAIR_SALT = utf8('distance-pair-v1')
-const AUTH_CONTEXT = utf8('distance-auth-v1')
 
 export function defaultRandomBytes(length: number): Uint8Array {
   const out = new Uint8Array(length)
@@ -135,50 +126,6 @@ export async function pairWithAgent(
       pairedAt: Date.now()
     }
   }
-}
-
-export async function authenticateAgent(
-  endpoints: PairingEndpoints,
-  identity: IdentityKeyMaterial,
-  paired: PairedAgent
-): Promise<AuthResult> {
-  const challenge = await endpoints.post('/auth/v1/challenge', { device_id: identity.deviceId }) as {
-    nonce?: unknown
-    agent_sig?: unknown
-  }
-  if (typeof challenge.nonce !== 'string' || typeof challenge.agent_sig !== 'string') {
-    throw new Error('agent returned a malformed auth challenge')
-  }
-  const nonce = b64urlDecode(challenge.nonce)
-  if (nonce.length !== 32) throw new Error('agent auth nonce is malformed')
-
-  if (!/^[0-9a-f]{64}$/.test(paired.spkiSha256) || !/^[0-9a-f]{64}$/.test(paired.certificateSha256)) {
-    throw new Error('stored agent certificate pins are malformed')
-  }
-  const spki = hexToBytes(paired.spkiSha256)
-  const certificate = hexToBytes(paired.certificateSha256)
-
-  // distance-auth-v1 signs the nonce plus the certificate pins sealed into the
-  // original pairing exchange. Fresh /api/info values are deliberately not
-  // trusted here: a different certificate must fail auth until re-pairing.
-  const signed = concatBytes(AUTH_CONTEXT, nonce, spki, certificate)
-  const agentPublicKey = b64urlDecode(paired.agentPublicKey)
-  let agentValid = false
-  try {
-    agentValid = ed25519.verify(b64urlDecode(challenge.agent_sig), signed, agentPublicKey)
-  } catch {
-    agentValid = false
-  }
-  if (!agentValid) throw new AgentAuthenticationError('agent authentication failed')
-  const clientSig = await signIdentity(identity, signed)
-  const response = await endpoints.post('/auth/v1/response', {
-    device_id: identity.deviceId,
-    sig: b64urlEncode(clientSig)
-  }) as { ticket?: unknown }
-  if (typeof response.ticket !== 'string' || response.ticket.length === 0) {
-    throw new Error('agent returned a malformed auth response')
-  }
-  return { ticket: response.ticket, spkiSha256: paired.spkiSha256, certificateSha256: paired.certificateSha256 }
 }
 
 async function responseError(res: Response): Promise<string> {

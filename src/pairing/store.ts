@@ -4,17 +4,18 @@ export interface PairedAgent {
   agentDeviceId: string
   // Raw ed25519 public keys and certificate pins are public data. They are
   // stored as base64url/hex; private identity keys never enter localStorage.
-  // SPKI and certificateSha256 are sealed at pairing, covered by auth signatures,
-  // and the certificate hash is consumed by WebTransport.
+  // SPKI and certificateSha256 are sealed at pairing. The certificate hash is
+  // consumed only as a WebTransport availability hint, not as the v1 trust root.
   agentPublicKey: string
   spkiSha256: string
   certificateSha256: string
   clientName: string
   pairedAt: number
   lastSeen?: number
-  // Version 1 means the pairing-derived WebSocket session key is expected in
-  // non-extractable IndexedDB storage. Pairings written before that key existed
-  // must be repeated; plaintext transport cannot fall back to unencrypted media.
+  // Version 1 means the raw 32-byte pairing session key required by
+  // distance-e2e-v1 is expected in private IndexedDB storage. Pairings written
+  // with only the old non-extractable HKDF key must be repeated; no downgrade
+  // or alternate HKDF construction is permitted.
   sessionKeyVersion?: number
 }
 

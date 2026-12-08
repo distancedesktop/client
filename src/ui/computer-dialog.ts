@@ -2,6 +2,7 @@ import type { ConnectionConfig } from '../types'
 import { el } from '../util'
 import { loadConnections, splitHostPort, DEFAULT_PORT, DEFAULT_AUTH_PORT, DEFAULT_SECURE_AUTH_PORT } from '../store'
 import { closeDialog, uid } from './controls'
+import { listRelayHosts, loadRelayConfig, relayConfigured, type RelayHost } from '../relay'
 
 export interface ComputerDialogCallbacks {
   onAdd: (config: ConnectionConfig) => void
@@ -61,6 +62,17 @@ export class ComputerDialog {
     ])
     ;(conn?.trustedCert ? caRadio : pinRadio).checked = true
 
+    const directRadio = input('radio', { name: `${id}-mode`, value: 'direct' })
+    const relayRadio = input('radio', { name: `${id}-mode`, value: 'relay' })
+    const modeSegmented = el('div', { class: 'seg wide', role: 'radiogroup', 'aria-label': 'Connect using' }, [
+      el('label', {}, [directRadio, el('span', { text: 'Direct / LAN' })]),
+      el('label', {}, [relayRadio, el('span', { text: 'Relay' })])
+    ])
+    ;(conn?.relayHostId ? relayRadio : directRadio).checked = true
+    const relaySelect = el('select', { class: 'in', name: 'relay-host', disabled: '' }) as HTMLSelectElement
+    const relayStatus = el('p', { class: 'hint', text: 'Configure a relay in Settings to load reachable hosts.' })
+    const relayHosts = new Map<string, RelayHost>()
+
     name.value = conn?.name ?? ''
     host.value = conn?.host ?? prefill?.host ?? ''
     port.value = String(conn?.port ?? prefill?.port ?? DEFAULT_PORT)
@@ -85,6 +97,32 @@ export class ComputerDialog {
     host.addEventListener('change', splitHost)
     host.addEventListener('input', syncNamePlaceholder)
     syncNamePlaceholder()
+
+    const relay = loadRelayConfig()
+    if (relayConfigured(relay)) {
+      relayStatus.textContent = 'Loading relay hosts…'
+      void listRelayHosts(relay).then(hosts => {
+        relaySelect.replaceChildren(...hosts.filter(h => h.online).map(h => {
+          relayHosts.set(h.host_id, h)
+          return el('option', { value: h.host_id, text: h.name })
+        }))
+        if (conn?.relayHostId) relaySelect.value = conn.relayHostId
+        syncMode()
+        relayStatus.textContent = relaySelect.options.length ? `${relaySelect.options.length} online host${relaySelect.options.length === 1 ? '' : 's'} from the relay. Direct address below is optional LAN fallback.` : 'No online relay hosts.'
+      }).catch(err => {
+        relayStatus.textContent = `Could not load relay hosts: ${err instanceof Error ? err.message : 'relay unavailable'}`
+      })
+    }
+    const syncMode = () => {
+      const relayMode = relayRadio.checked
+      relaySelect.hidden = !relayMode
+      relayStatus.hidden = !relayMode
+      relaySelect.disabled = !relayMode || relaySelect.options.length === 0
+      host.placeholder = relayMode ? 'optional direct LAN fallback' : 'hostname or IP'
+    }
+    directRadio.addEventListener('change', syncMode)
+    relayRadio.addEventListener('change', syncMode)
+    syncMode()
 
     host.addEventListener('input', () => setError(host, hostError, ''))
     port.addEventListener('input', () => setError(port, hostError, ''))
@@ -127,11 +165,17 @@ export class ComputerDialog {
       ]),
       el('div', { class: 'f' }, [el('label', { for: authPort.id, text: 'API / WebSocket port' }), authPort, authError]),
       el('fieldset', { class: 'f' }, [
+        el('legend', { text: 'Connect using' }),
+        modeSegmented,
+        relaySelect,
+        relayStatus
+      ]),
+      el('fieldset', { class: 'f direct-details' }, [
         el('legend', { text: 'Certificate' }),
         segmented,
-        el('p', { class: 'hint', text: 'Pairing pin uses the agent’s plaintext API port with pairing-key session encryption. Trusted CA uses HTTPS/WSS for a reverse proxy or CA-signed certificate the browser already trusts.' })
+        el('p', { class: 'hint', text: 'Pairing pin uses the agent’s plaintext API port with distance-e2e-v1. Trusted CA uses HTTPS/WSS for a reverse proxy or CA-signed certificate the browser already trusts.' })
       ]),
-      el('p', { class: 'hint', text: 'On the first connect Distance asks for the six-digit code shown by distance-agent pair. No token or certificate fingerprint is needed.' }),
+      el('p', { class: 'hint', text: 'On the first connect Distance asks for the six-digit code shown by distance-agent pair. Pairing remains end-to-end through a relay. No token or certificate fingerprint is needed.' }),
       actions
     )
 
@@ -145,9 +189,10 @@ export class ComputerDialog {
       const authPortValue = authPort.value.trim() === '' ? modeAuthDefault : Number(authPort.value.trim())
 
       const errors: Array<[HTMLElement, HTMLElement, string]> = []
-      if (!hostValue) errors.push([host, hostError, 'Required'])
+      if (!hostValue && directRadio.checked) errors.push([host, hostError, 'Required'])
       else if (!Number.isInteger(portValue) || portValue < 1 || portValue > 65535) errors.push([port, hostError, 'WebTransport port must be 1–65535'])
       if (!Number.isInteger(authPortValue) || authPortValue < 1 || authPortValue > 65535) errors.push([authPort, authError, 'API port must be 1–65535'])
+      if (relayRadio.checked && !relaySelect.value) errors.push([host, hostError, 'Choose an online relay host'])
       for (const [ctl, out, msg] of errors) setError(ctl, out, msg)
       if (errors.length) {
         errors[0][0].focus()
@@ -155,14 +200,17 @@ export class ComputerDialog {
       }
 
       const stored = conn ? loadConnections().find(c => c.id === conn.id) ?? conn : null
+      const selectedRelayHost = relayRadio.checked ? relaySelect.value : ''
+      const relayName = selectedRelayHost ? relayHosts.get(selectedRelayHost)?.name ?? '' : ''
       const config: ConnectionConfig = {
         id: stored?.id ?? crypto.randomUUID(),
-        name: name.value.trim() || hostValue,
+        name: name.value.trim() || (selectedRelayHost ? relayName : hostValue),
         host: hostValue,
         port: portValue,
         fingerprints: trustedCert || stored?.trustedCert ? [] : stored?.fingerprints ?? [],
         authPort: authPortValue === modeAuthDefault ? undefined : authPortValue,
-        trustedCert
+        trustedCert,
+        relayHostId: selectedRelayHost || undefined
       }
       closeDialog(this.dialog, () => stored ? this.cbs.onUpdate(config) : this.cbs.onAdd(config))
     })

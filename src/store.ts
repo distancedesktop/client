@@ -75,7 +75,9 @@ export function splitHostPort(value: string): { host: string, port?: string } {
 }
 
 export function endpoint(conn: ConnectionConfig): string {
-  return conn.port === DEFAULT_PORT ? conn.host : `${conn.host}:${conn.port}`
+  const direct = conn.host ? (conn.port === DEFAULT_PORT ? conn.host : `${conn.host}:${conn.port}`) : ''
+  if (conn.relayHostId) return direct ? `relay · ${direct}` : 'relay'
+  return direct
 }
 
 // When each connection last connected or failed, for the home cards.

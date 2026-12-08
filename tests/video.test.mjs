@@ -2,6 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { registerHooks } from 'node:module'
 import { ed25519 } from '@noble/curves/ed25519'
+import { hkdf } from '@noble/hashes/hkdf'
+import { hmac } from '@noble/hashes/hmac'
+import { sha256 } from '@noble/hashes/sha256'
 import { VideoRecordParser } from '../src/video.ts'
 import { Decoder } from '../src/decoder.ts'
 
@@ -25,6 +28,7 @@ const { displayNumber, layoutDisplays } = await import('../src/ui/displays.ts')
 const { MemoryPairingStore } = await import('../src/pairing/store.ts')
 const { deviceIdForPublicKey } = await import('../src/pairing/identity.ts')
 const { AgentHttpError } = await import('../src/pairing/protocol.ts')
+const { startSpake2Agent, finishSpake2Agent, pairingTranscript } = await import('../src/pairing/spake2.ts')
 const { b64urlDecode, b64urlEncode, concatBytes, hexToBytes, utf8 } = await import('../src/pairing/encoding.ts')
 
 
@@ -73,6 +77,65 @@ function installFakeIndexedDB() {
 }
 installFakeIndexedDB()
 
+
+function pairingKeys(shared) {
+  return {
+    confirm: hkdf(sha256, shared, utf8('distance-pair-v1'), utf8('confirm'), 32),
+    seal: hkdf(sha256, shared, utf8('distance-pair-v1'), utf8('seal'), 32)
+  }
+}
+
+async function sealPairing(key, plaintext) {
+  const nonce = new Uint8Array(12).fill(4)
+  const cryptoKey = await crypto.subtle.importKey('raw', key, { name: 'AES-GCM' }, false, ['encrypt'])
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, cryptoKey, plaintext))
+  return concatBytes(nonce, ciphertext)
+}
+
+class RacePairingAgent {
+  constructor(code) {
+    this.code = code
+    this.agentPublic = ed25519.getPublicKey(new Uint8Array(32).fill(7))
+    this.spki = new Uint8Array(32).fill(9)
+    this.certificate = new Uint8Array(32).fill(8)
+  }
+
+  async get(path) {
+    if (path === '/api/info') return {}
+    throw new AgentHttpError(404, 'not found')
+  }
+
+  async post(path, body) {
+    if (path === '/pair/v1/start') {
+      const started = startSpake2Agent(this.code)
+      this.session = {
+        state: started.state,
+        messageA: b64urlDecode(body.pake_msg_A),
+        messageB: started.message,
+        clientName: body.client_name,
+        id: 'race-session'
+      }
+      return { pake_msg_B: b64urlEncode(started.message), session_id: this.session.id }
+    }
+    if (path === '/pair/v1/finish') {
+      const session = this.session
+      const shared = finishSpake2Agent(session.state, session.messageA)
+      const keys = pairingKeys(shared)
+      const transcript = pairingTranscript(session.messageA, session.clientName, session.messageB, session.id)
+      const confirmB = hmac(sha256, keys.confirm, concatBytes(utf8('B'), transcript))
+      const sealed = await sealPairing(keys.seal, concatBytes(this.agentPublic, this.spki, this.certificate))
+      return { confirm_B: b64urlEncode(confirmB), sealed: b64urlEncode(sealed) }
+    }
+    throw new AgentHttpError(404, 'not found')
+  }
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
 const testIdentityKeys = await crypto.subtle.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])
 const testIdentityPublic = new Uint8Array(await crypto.subtle.exportKey('raw', testIdentityKeys.publicKey))
 const testIdentity = {
@@ -81,8 +144,8 @@ const testIdentity = {
   deviceId: deviceIdForPublicKey(testIdentityPublic)
 }
 
-const testSessionKey = await crypto.subtle.importKey('raw', new Uint8Array(32).fill(3), 'HKDF', false, ['deriveKey'])
-idbStores.set('identity', new Map([['ws-session-key:c', testSessionKey]]))
+const testSessionKey = new Uint8Array(32).fill(3)
+idbStores.set('identity', new Map([['ws-session-key:c', { kind: 'distance-e2e-session-key-v1', bytes: testSessionKey }]]))
 
 function wire(flags, timestampMs, data) {
   const bytes = new Uint8Array(13 + data.length)
@@ -318,66 +381,18 @@ test('pasted endpoints split bracketed IPv6 and hostname ports', () => {
 test('transport close is harmless when empty, active or already closed', async () => {
   const t = new Transport()
   assert.doesNotThrow(() => t.close())
-  for (const fail of [false, true]) {
-    let writerCloses = 0
-    let sessionCloses = 0
-    t.ctrlWriter = {
-      close() {
-        writerCloses++
-        return fail ? Promise.reject(new Error('The session is closed')) : Promise.resolve()
-      }
+  let closes = 0
+  t.activeConnection = {
+    close() {
+      closes++
+      if (closes === 1) throw new Error('already closed')
     }
-    t.wt = {
-      close() {
-        sessionCloses++
-        if (fail) throw new Error('The session is closed')
-      }
-    }
-    assert.doesNotThrow(() => t.close())
-    assert.doesNotThrow(() => t.close())
-    assert.equal(t.connected, false)
-    assert.equal(writerCloses, 1)
-    assert.equal(sessionCloses, 1)
-    await new Promise(resolve => setImmediate(resolve))
   }
-})
-
-test('transport.closed rejection and close during its notification do not leak rejections', async () => {
-  const previousWT = globalThis.WebTransport
-  let rejectClosed
-  globalThis.WebTransport = class {
-    ready = Promise.resolve()
-    closed = new Promise((_, reject) => { rejectClosed = reject })
-    async createBidirectionalStream() {
-      return {
-        writable: { getWriter: () => ({ close: () => Promise.reject(new Error('The session is closed')) }) },
-        readable: { getReader: () => ({ read: () => new Promise(() => {}) }) }
-      }
-    }
-    get incomingUnidirectionalStreams() {
-      return { getReader: () => ({ read: () => new Promise(() => {}) }) }
-    }
-    close() { throw new Error('The session is closed') }
-  }
-  const t = new Transport()
-  let notifications = 0
-  t.onMessage(() => {
-    notifications++
-    t.close()
-    throw new Error('The session is closed')
-  })
-  try {
-    assert.equal(await t.tryWebTransportUpgrade('https://localhost:52020/wt', ''), true)
-    t.active = 'wt'
-    rejectClosed(new Error('The session is closed'))
-    await new Promise(resolve => setImmediate(resolve))
-    assert.equal(notifications, 1)
-    assert.equal(t.connected, false)
-  } finally {
-    t.close()
-    if (previousWT === undefined) delete globalThis.WebTransport
-    else globalThis.WebTransport = previousWT
-  }
+  assert.doesNotThrow(() => t.close())
+  assert.doesNotThrow(() => t.close())
+  assert.equal(t.connected, false)
+  assert.equal(closes, 1)
+  await new Promise(resolve => setImmediate(resolve))
 })
 
 // Just enough DOM for StreamPanel's session controls.
@@ -541,7 +556,7 @@ const tick = async () => {
 
 test('pairing gate: an unpaired host prompts before any network connect', async () => {
   const urls = []
-  const { panel, statuses } = gatedPanel(async ({ url }) => urls.push(url), authEndpoints(), { paired: false })
+  const { panel, statuses } = gatedPanel(async opts => urls.push(opts.direct.wsUrl), authEndpoints(), { paired: false })
   await panel.connect()
   assert.deepEqual(statuses, ['pairing'])
   assert.equal(urls.length, 0)
@@ -578,9 +593,9 @@ test('websocket connect: first failure is not a pairing prompt; reconnects use t
   const urls = []
   const keys = []
   let refuse = false
-  const { panel, statuses } = gatedPanel(async ({ url, sessionKey }) => {
-    urls.push(url)
-    keys.push(sessionKey)
+  const { panel, statuses } = gatedPanel(async opts => {
+    urls.push(opts.direct.wsUrl)
+    keys.push(opts.sessionKey.slice())
     if (refuse) throw new Error('Opening handshake failed.')
   })
   try {
@@ -588,7 +603,7 @@ test('websocket connect: first failure is not a pairing prompt; reconnects use t
     assert.equal(statuses.at(-1), 'connected')
     assert.equal(urls[0], 'ws://desk.local:52021/ws')
     assert.equal(new URL(urls[0]).searchParams.has('ticket'), false)
-    assert.equal(keys[0], testSessionKey)
+    assert.deepEqual(keys[0], testSessionKey)
 
     refuse = true
     panel.handleMessage({ type: 'transport-closed' })
@@ -604,7 +619,7 @@ test('websocket connect: first failure is not a pairing prompt; reconnects use t
     }
     assert.equal(statuses.at(-1), 'connected')
     assert.ok(urls.length >= 2, 'each reconnect opens a fresh WebSocket')
-    assert.ok(keys.every(k => k === testSessionKey), 'reconnects reuse the stored non-extractable pairing key')
+    assert.ok(keys.every(k => Buffer.compare(Buffer.from(k), Buffer.from(testSessionKey)) === 0), 'reconnects reuse the stored pairing session key')
     assert.ok(!statuses.includes('pairing'), 'reconnects never ask for the pairing code again')
   } finally {
     console.debug = previousDebug
@@ -617,8 +632,9 @@ test('websocket connect URLs carry no bearer ticket', async () => {
   const previousDebug = console.debug
   console.debug = () => {}
   const urls = []
-  const { panel } = gatedPanel(async ({ url }) => {
-    urls.push(url)
+  const { panel } = gatedPanel(async opts => {
+    urls.push(opts.direct.wsUrl)
+    const url = opts.direct.wsUrl
     throw new SyntaxError(`Failed to construct 'WebSocket': The URL '${url}' is invalid.`)
   })
   try {
@@ -630,6 +646,40 @@ test('websocket connect URLs carry no bearer ticket', async () => {
     assert.equal(getDebugLogs().some(line => line.includes('ticket=')), false)
   } finally {
     console.debug = previousDebug
+  }
+})
+
+
+test('a destroyed panel does not write the pairing session key after pairing resolves', async () => {
+  const backing = idbStores.get('identity')
+  const keyName = 'ws-session-key:c'
+  const previousKey = backing.get(keyName)
+  backing.delete(keyName)
+  const finishSeen = deferred()
+  const releaseFinish = deferred()
+  const agent = new RacePairingAgent('123456')
+  const endpoints = {
+    get: path => agent.get(path),
+    async post(path, body) {
+      if (path !== '/pair/v1/finish') return agent.post(path, body)
+      const response = agent.post(path, body)
+      finishSeen.resolve()
+      await releaseFinish.promise
+      return response
+    }
+  }
+  const { panel } = gatedPanel(async () => {}, endpoints, { paired: false })
+  try {
+    const finished = panel.finishPairing('123456')
+    await finishSeen.promise
+    panel.destroyed = true
+    releaseFinish.resolve()
+    await finished
+    assert.equal(backing.get(keyName), undefined, 'the abandoned pairing never starts writing its session key')
+    assert.equal(panel.pairingStore.get('c'), undefined)
+  } finally {
+    if (previousKey) backing.set(keyName, previousKey)
+    else backing.delete(keyName)
   }
 })
 
@@ -987,4 +1037,80 @@ test('displays are numbered and laid out by position', () => {
   assert.ok(tiles[1].top > 0, 'and lower, as arranged')
   const mirrored = layoutDisplays([d1, { ...d2, x: 0, y: 0 }], 420, 138)
   assert.equal(mirrored.tiles[1].top, 0, 'overlapping displays fall back to a row')
+})
+
+test('WebRTC remote ICE received before the answer is queued and applied afterward', async () => {
+  const { WebRTCV1Connection } = await import('../src/transport.ts')
+  const previousPC = globalThis.RTCPeerConnection
+  const listeners = []
+  const sent = []
+  const pcs = []
+  class FakeDataChannel {
+    constructor(label) {
+      this.label = label
+      this.readyState = 'connecting'
+      this.listeners = new Map()
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, [])
+      this.listeners.get(type).push(fn)
+    }
+    emit(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event) }
+    send() {}
+    close() {
+      this.readyState = 'closed'
+      queueMicrotask(() => this.emit('close'))
+    }
+  }
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.sctp = { maxMessageSize: 65536 }
+      this.channels = new Map()
+      this.ice = []
+      pcs.push(this)
+    }
+    createDataChannel(label) {
+      const channel = new FakeDataChannel(label)
+      this.channels.set(label, channel)
+      return channel
+    }
+    async createOffer() { return { sdp: 'offer-sdp' } }
+    async setLocalDescription() {}
+    async setRemoteDescription(description) { this.remoteDescription = description }
+    async addIceCandidate(init) {
+      if (!this.remoteDescription) throw new Error('remote description is not installed')
+      this.ice.push(init)
+    }
+    close() { for (const channel of this.channels.values()) channel.close() }
+  }
+  const signaling = {
+    onMessage(fn) { listeners.push(fn); return () => listeners.splice(listeners.indexOf(fn), 1) },
+    send(msg) { sent.push(msg) },
+    emit(msg) { for (const fn of [...listeners]) fn(msg) }
+  }
+  globalThis.RTCPeerConnection = FakeRTCPeerConnection
+  try {
+    const conn = new WebRTCV1Connection({ attempt_id: 'attempt_rtc', path: 'wrtc', transport: 'wrtc', ice_servers: [] }, signaling, 'rs_1', 'attempt_rtc')
+    const params = {
+      hostId: 'host_1', clientSessionId: 'cs_1', attemptId: 'attempt_rtc', deviceId: 'device',
+      identity: {}, sessionKey: new Uint8Array(32), agent: { deviceId: 'agent', publicKey: new Uint8Array(32) }
+    }
+    const connect = conn.connect(params)
+    connect.catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(sent.some(msg => msg.type === 'rtc-offer'), true)
+    signaling.emit({
+      type: 'rtc-ice', relay_session_id: 'rs_1', attempt_id: 'attempt_rtc',
+      candidate: 'candidate:1 1 udp 2130706431 192.0.2.1 3478 typ host', sdpMid: '0', sdpMLineIndex: 0
+    })
+    assert.equal(pcs[0].ice.length, 0, 'ICE must not be applied before the remote answer')
+    signaling.emit({ type: 'rtc-answer', relay_session_id: 'rs_1', attempt_id: 'attempt_rtc', sdp: 'answer-sdp' })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(pcs[0].ice.length, 1)
+    assert.equal(pcs[0].ice[0].sdpMid, '0')
+    conn.close()
+    await assert.rejects(connect)
+  } finally {
+    globalThis.RTCPeerConnection = previousPC
+  }
 })

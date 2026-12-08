@@ -17,7 +17,7 @@ registerHooks({
 })
 
 const { startSpake2, finishSpake2, startSpake2Agent, finishSpake2Agent, pairingTranscript } = await import('../src/pairing/spake2.ts')
-const { pairWithAgent, authenticateAgent, AgentAuthenticationError, AgentHttpError } = await import('../src/pairing/protocol.ts')
+const { pairWithAgent, AgentHttpError } = await import('../src/pairing/protocol.ts')
 const { loadIdentity, MemoryIdentityBacking } = await import('../src/pairing/identity.ts')
 const { b64urlDecode, b64urlEncode, bytesToHex, concatBytes, equalBytes, hexToBytes, utf8 } = await import('../src/pairing/encoding.ts')
 
@@ -98,7 +98,6 @@ class MockPairingAgent {
     this.certificate = certificate
     this.requests = []
     this.wrongAttempts = 0
-    this.ticketCounter = 0
   }
 
   async get(path) {
@@ -110,8 +109,6 @@ class MockPairingAgent {
     this.requests.push({ path, body: structuredClone(body) })
     if (path === '/pair/v1/start') return this.pairStart(body)
     if (path === '/pair/v1/finish') return this.pairFinish(body)
-    if (path === '/auth/v1/challenge') return this.challenge(body)
-    if (path === '/auth/v1/response') return this.response(body)
     throw new AgentHttpError(404, 'not found')
   }
 
@@ -145,19 +142,6 @@ class MockPairingAgent {
     return { confirm_B: b64urlEncode(confirmB), sealed: b64urlEncode(sealed) }
   }
 
-  challenge(body) {
-    this.lastDeviceId = body.device_id
-    this.nonce = new Uint8Array(32).fill(3)
-    const sig = ed25519.sign(concatBytes(utf8('distance-auth-v1'), this.nonce, this.spki, this.certificate), this.agentSecret)
-    return { nonce: b64urlEncode(this.nonce), agent_sig: b64urlEncode(sig) }
-  }
-
-  response(body) {
-    const signed = concatBytes(utf8('distance-auth-v1'), this.nonce, this.spki, this.certificate)
-    assert.equal(body.device_id, this.lastDeviceId)
-    assert.equal(ed25519.verify(b64urlDecode(body.sig), signed, this.clientPublic), true)
-    return { ticket: `ticket-${++this.ticketCounter}` }
-  }
 }
 
 async function testIdentity() {
@@ -187,45 +171,4 @@ test('wrong pairing code fails confirmation without exposing a distinct error', 
   )
   assert.equal(agent.wrongAttempts, 1)
   assert.deepEqual(agent.requests.map(r => r.path), ['/pair/v1/start', '/pair/v1/finish'])
-})
-
-
-test('auth rejects a certificate pin mismatch before accepting a ticket', async () => {
-  const identity = await testIdentity()
-  const agent = new MockPairingAgent()
-  agent.clientPublic = identity.publicKey
-  const paired = {
-    agentDeviceId: 'unused',
-    agentPublicKey: b64urlEncode(agent.agentPublic),
-    spkiSha256: bytesToHex(agent.spki),
-    certificateSha256: bytesToHex(new Uint8Array(32).fill(6)),
-    clientName: vector.client_name,
-    pairedAt: Date.now()
-  }
-  await assert.rejects(authenticateAgent(agent, identity, paired), AgentAuthenticationError)
-  assert.deepEqual(agent.requests.map(r => r.path), ['/auth/v1/challenge'])
-})
-
-test('reconnect authenticates with stored keys and receives a ticket without any code', async () => {
-  const identity = await testIdentity()
-  const agent = new MockPairingAgent()
-  agent.clientPublic = identity.publicKey
-  const paired = {
-    agentDeviceId: 'unused',
-    agentPublicKey: b64urlEncode(agent.agentPublic),
-    spkiSha256: bytesToHex(agent.spki),
-    certificateSha256: bytesToHex(agent.certificate),
-    clientName: vector.client_name,
-    pairedAt: Date.now()
-  }
-  const first = await authenticateAgent(agent, identity, paired)
-  const second = await authenticateAgent(agent, identity, paired)
-  assert.equal(first.ticket, 'ticket-1')
-  assert.equal(second.ticket, 'ticket-2')
-  assert.equal(first.spkiSha256, bytesToHex(agent.spki))
-  assert.equal(first.certificateSha256, bytesToHex(agent.certificate))
-  assert.deepEqual(agent.requests.map(r => r.path), [
-    '/auth/v1/challenge', '/auth/v1/response',
-    '/auth/v1/challenge', '/auth/v1/response'
-  ])
 })
