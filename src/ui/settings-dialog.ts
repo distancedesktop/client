@@ -77,7 +77,7 @@ export class SettingsDialog {
         const before = loadRelayConfig()
         saveRelayConfig({ baseUrl: relayUrl.value, accessToken: relayToken.value })
         const after = loadRelayConfig()
-        if (after.baseUrl !== before.baseUrl && before.accessToken) relayToken.value = ''
+        if (after.baseUrl !== before.baseUrl && after.accessToken === '') relayToken.value = ''
         relayError.textContent = ''
       } catch (err) {
         relayError.textContent = err instanceof Error ? err.message : 'Invalid relay URL'
