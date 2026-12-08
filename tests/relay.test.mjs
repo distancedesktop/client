@@ -137,7 +137,7 @@ test('signaling sends auth as the first message and accepts auth-ok before conne
   }
 })
 
-test('changing the relay origin does not carry an untouched token to the new server', async () => {
+test('changing the relay origin drops the stored token even when the field still contains it', async () => {
   const { relayConfigForSave, saveRelayConfig, loadRelayConfig } = await import('../src/relay.ts')
   const existing = { baseUrl: 'https://relay-one.example', accessToken: 'old-secret' }
   assert.deepEqual(
@@ -146,7 +146,8 @@ test('changing the relay origin does not carry an untouched token to the new ser
   )
   assert.deepEqual(
     relayConfigForSave(existing, { baseUrl: 'https://relay-two.example', accessToken: 'new-secret' }),
-    { baseUrl: 'https://relay-two.example', accessToken: 'new-secret' }
+    { baseUrl: 'https://relay-two.example', accessToken: '' },
+    'even a token submitted in the same edit is not trusted across an origin change'
   )
   assert.deepEqual(
     relayConfigForSave(existing, { baseUrl: 'https://relay-one.example/', accessToken: 'old-secret' }),
@@ -158,4 +159,13 @@ test('changing the relay origin does not carry an untouched token to the new ser
   saveRelayConfig({ baseUrl: 'https://relay-two.example', accessToken: 'old-secret' })
   assert.equal(loadRelayConfig().accessToken, '')
   assert.equal(loadRelayConfig().baseUrl, 'https://relay-two.example')
+
+  // Regression: the settings input may still visibly contain the old secret
+  // after the first origin change. A second URL edit must not re-save it.
+  saveRelayConfig({ baseUrl: 'https://relay-three.example', accessToken: 'old-secret' })
+  assert.equal(loadRelayConfig().accessToken, '')
+  assert.equal(loadRelayConfig().baseUrl, 'https://relay-three.example')
+
+  saveRelayConfig({ baseUrl: 'https://relay-three.example', accessToken: 'explicit-secret' })
+  assert.equal(loadRelayConfig().accessToken, 'explicit-secret', 'a token entered after the origin change is saved')
 })
