@@ -70,8 +70,6 @@ class SelectionAmbiguousError extends Error {
   }
 }
 
-const WT_PROTOCOLS = ['moq-lite-04']
-
 function randomAttemptId(): string {
   return randomId('attempt')
 }
@@ -120,7 +118,7 @@ export function normalizeFingerprint(hex: string): string {
 }
 
 function buildOptions(fingerprints: string[]): WebTransportOptions {
-  const opts: Record<string, unknown> = { protocols: WT_PROTOCOLS }
+  const opts: Record<string, unknown> = {}
   if (fingerprints.length > 0) {
     opts.serverCertificateHashes = fingerprints.map(fp => ({ algorithm: 'sha-256', value: parseFingerprint(fp) }))
   }
