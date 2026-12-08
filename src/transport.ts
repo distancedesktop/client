@@ -65,9 +65,39 @@ type StatsHandler = (stats: TransportStats) => void
 type ActiveTransport = 'ws' | 'wss' | 'wt' | 'wrtc' | null
 type FailureClass = 'transport' | 'e2e-auth' | 'forbidden'
 
-class SelectionAmbiguousError extends Error {
+export class SelectionAmbiguousError extends Error {
   constructor() {
     super('selection acknowledgement timed out; connect intent is ambiguous')
+  }
+}
+
+export class CandidateCancelledError extends Error {
+  constructor() {
+    super('candidate cancelled after a sibling won')
+  }
+}
+
+export class AttemptSelectionCoordinator {
+  private chain: Promise<void> = Promise.resolve()
+  private settled = false
+
+  async select(conn: V1Connection, clientSessionId: string, timeoutMs: () => number, cancelled: () => boolean): Promise<void> {
+    const run = this.chain.then(async () => {
+      if (this.settled || cancelled()) throw new CandidateCancelledError()
+      const remaining = timeoutMs()
+      if (remaining <= 0) throw new Error('candidate budget expired')
+      try {
+        await conn.select(clientSessionId, remaining)
+        this.settled = true
+      } catch (err) {
+        // A transmitted but unacknowledged selection makes the whole connect
+        // intent ambiguous. Queued siblings must not be selected under it.
+        if (err instanceof SelectionAmbiguousError) this.settled = true
+        throw err
+      }
+    })
+    this.chain = run.catch(() => { /* later queued attempts inspect the shared state */ })
+    return run
   }
 }
 
@@ -941,11 +971,12 @@ export class Transport {
     const handles = new Map<Candidate, Handle>()
     const running = new Map<Candidate, Promise<{ conn: V1Connection | null, candidate: Candidate, err?: unknown }>>()
     const failures: unknown[] = []
+    const selections = new AttemptSelectionCoordinator()
 
     const launch = (candidate: Candidate) => {
       const handle: Handle = { conn: null, cancelled: false }
       handles.set(candidate, handle)
-      const promise = this.tryCandidate(candidate, plan, clientSessionId, opts, direct, handle)
+      const promise = this.tryCandidate(candidate, plan, clientSessionId, opts, direct, handle, selections)
         .then(conn => ({ conn, candidate }))
         .catch(err => ({ conn: null, candidate, err }))
       running.set(candidate, promise)
@@ -964,6 +995,7 @@ export class Transport {
         clearCandidateFailure(result.candidate)
         return result.conn
       }
+      if (result.err instanceof CandidateCancelledError) continue
       if (result.err instanceof SelectionAmbiguousError) {
         for (const handle of handles.values()) {
           handle.cancelled = true
@@ -993,7 +1025,7 @@ export class Transport {
     } catch { /* signaling may already be down */ }
   }
 
-  private async tryCandidate(candidate: Candidate, plan: CandidatePlan | null, clientSessionId: string, opts: ConnectOptions, direct: DirectConnectConfig | undefined, handle?: { conn: V1Connection | null, cancelled: boolean }): Promise<V1Connection> {
+  private async tryCandidate(candidate: Candidate, plan: CandidatePlan | null, clientSessionId: string, opts: ConnectOptions, direct: DirectConnectConfig | undefined, handle: { conn: V1Connection | null, cancelled: boolean } | undefined, selections: AttemptSelectionCoordinator): Promise<V1Connection> {
     const budget = plan ? candidateBudget(plan, candidate) : candidate.transport === 'wt' ? 1500 : 2000
     const relayAuth = plan && candidate.client_relay_token ? {
       relay_session_id: plan.relay_session_id,
@@ -1019,7 +1051,7 @@ export class Transport {
     if (handle) handle.conn = conn
     if (handle?.cancelled) {
       conn.close()
-      throw new Error('candidate cancelled after a sibling won')
+      throw new CandidateCancelledError()
     }
     const params: AttemptParams = {
       hostId: plan ? '' : '',
@@ -1034,10 +1066,9 @@ export class Transport {
     try {
       const started = performance.now()
       await withTimeout(conn.connect(params), budget, 'candidate budget expired')
-      if (handle?.cancelled) throw new Error('candidate cancelled after a sibling won')
-      const remaining = Math.max(1, budget - (performance.now() - started))
-      await conn.select(clientSessionId, remaining)
-      if (handle?.cancelled) throw new Error('candidate cancelled after a sibling won')
+      if (handle?.cancelled) throw new CandidateCancelledError()
+      await selections.select(conn, clientSessionId, () => budget - (performance.now() - started), () => !!handle?.cancelled)
+      if (handle?.cancelled) throw new CandidateCancelledError()
       return conn
     } catch (err) {
       conn.close()
