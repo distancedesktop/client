@@ -111,3 +111,74 @@ test('structured signaling forbidden codes are terminal failure classifications'
   assert.equal(classifyFailure(new SignalingError('host access requires another account', 'forbidden')), 'forbidden')
   assert.equal(classifyFailure(new SignalingError('the relay declined this request', 'host-unavailable')), 'transport')
 })
+
+function fakeRelaySignaling() {
+  const handlers = new Set()
+  return {
+    baseUrl: 'https://relay.example',
+    handlers,
+    sent: [],
+    isOpen: true,
+    async open() {},
+    close() { this.isOpen = false },
+    onMessage(handler) {
+      handlers.add(handler)
+      return () => handlers.delete(handler)
+    },
+    emit(msg) {
+      for (const handler of [...handlers]) handler(msg)
+    },
+    send(msg) { this.sent.push(msg) },
+    sendConnect(_hostId, clientSessionId) {
+      queueMicrotask(() => this.emit({
+        type: 'candidates',
+        relay_session_id: 'rs_test',
+        client_session_id: clientSessionId,
+        race_group: [],
+        budgets_ms: {},
+        candidates: []
+      }))
+    }
+  }
+}
+
+test('failed relay racing does not leave a session-close listener behind for direct fallback', async () => {
+  const { Transport } = await import('../src/transport.ts')
+  const transport = new Transport()
+  const signaling = fakeRelaySignaling()
+  transport.raceCandidates = async () => { throw new Error('relay candidates failed') }
+  let directFallback = false
+  transport.connectDirect = async () => { directFallback = true }
+  await transport.connectRelay({
+    relay: { signaling, hostId: 'host_a' },
+    direct: { wsUrl: 'ws://agent.example/ws' }
+  })
+  assert.equal(directFallback, true)
+  assert.equal(signaling.handlers.size, 0, 'no relay session-close listener may survive into direct fallback')
+})
+
+test('relay session-close listener is scoped to its winner and removed on close', async () => {
+  const { Transport } = await import('../src/transport.ts')
+  const transport = new Transport()
+  const signaling = fakeRelaySignaling()
+  let closes = 0
+  const winner = {
+    transport: 'wss',
+    path: 'wss-relay',
+    attemptId: 'attempt_winner',
+    rxBytes: 0,
+    close() { closes++ },
+    setControlHandler() {},
+    setVideoHandler() {},
+    sendControlJson() {}
+  }
+  transport.raceCandidates = async () => winner
+  await transport.connectRelay({
+    relay: { signaling, hostId: 'host_a' },
+    direct: { wsUrl: 'ws://agent.example/ws' }
+  })
+  assert.equal(signaling.handlers.size, 1)
+  transport.close()
+  assert.equal(signaling.handlers.size, 0)
+  assert.equal(closes, 1)
+})

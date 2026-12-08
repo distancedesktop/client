@@ -176,6 +176,16 @@ export function classifyFailure(err: unknown): FailureClass {
   return 'transport'
 }
 
+function candidateSuppressionScope(candidate: Candidate, plan: CandidatePlan | null, opts: ConnectOptions): string {
+  if (plan && opts.relay) return `relay:${opts.relay.signaling.baseUrl}|host:${opts.relay.hostId}`
+  if (!plan && candidate.url) {
+    try {
+      return `direct:${new URL(candidate.url).host}`
+    } catch { /* fall through to the direct-only scope */ }
+  }
+  return 'direct'
+}
+
 interface AttemptParams {
   hostId: string
   clientSessionId: string
@@ -878,6 +888,7 @@ export class Transport {
   private pendingSince: number[] = []
   private relaySignaling: RelaySignaling | null = null
   private relaySession: { relaySessionId: string, clientSessionId: string, attemptId: string } | null = null
+  private relayCloseListener: (() => void) | null = null
   onMessage(h: MessageHandler) { this.msgHandler = h }
   setVideoHandler(h: VideoHandler) { this.videoHandler = h }
   onStats(h: StatsHandler) { this.statsHandler = h }
@@ -940,13 +951,6 @@ export class Transport {
       })
       relay.signaling.sendConnect(relay.hostId, clientSessionId)
       const plan = await withTimeout(planPromise, 8000, 'timed out waiting for relay candidate plan')
-      relay.signaling.onMessage(msg => {
-        if (msg.type === 'session-close' && msg.relay_session_id === plan.relay_session_id && msg.client_session_id === clientSessionId) {
-          this.relaySession = null
-          this.activeConnection?.close()
-          this.handleControl({ type: 'transport-closed' })
-        }
-      })
       const winner = await this.raceCandidates(plan.candidates, plan, clientSessionId, opts, opts.direct)
       relay.signaling.send({
         type: 'connect-complete',
@@ -956,6 +960,17 @@ export class Transport {
       })
       this.relaySession = { relaySessionId: plan.relay_session_id, clientSessionId, attemptId: winner.attemptId }
       this.activate(winner)
+      const connection = winner
+      const off = relay.signaling.onMessage(msg => {
+        if (msg.type === 'session-close' && msg.relay_session_id === plan.relay_session_id && msg.client_session_id === clientSessionId) {
+          if (this.relayCloseListener === off) this.relayCloseListener = null
+          off()
+          this.relaySession = null
+          connection.close()
+          if (this.activeConnection === connection) this.handleControl({ type: 'transport-closed' })
+        }
+      })
+      this.relayCloseListener = off
     } catch (err) {
       const terminal = classifyFailure(err) === 'forbidden' || err instanceof SelectionAmbiguousError
       // Relay-mediated setup can fail when a previously paired host is actually
@@ -970,7 +985,8 @@ export class Transport {
   }
 
   private async raceCandidates(candidates: Candidate[], plan: CandidatePlan | null, clientSessionId: string, opts: ConnectOptions, direct: DirectConnectConfig | undefined): Promise<V1Connection> {
-    const usable = candidates.filter(c => !candidateSuppressed(c) && !(c.transport === 'ws' && location.protocol === 'https:'))
+    const scopeFor = (candidate: Candidate) => candidateSuppressionScope(candidate, plan, opts)
+    const usable = candidates.filter(c => !candidateSuppressed(c, scopeFor(c)) && !(c.transport === 'ws' && location.protocol === 'https:'))
     if (!usable.length) throw new Error('no usable transport candidates')
     let next = 0
     interface Handle { conn: V1Connection | null, cancelled: boolean }
@@ -998,7 +1014,7 @@ export class Transport {
           handle.cancelled = true
           handle.conn?.close()
         }
-        clearCandidateFailure(result.candidate)
+        clearCandidateFailure(result.candidate, scopeFor(result.candidate))
         return result.conn
       }
       if (result.err instanceof CandidateCancelledError) continue
@@ -1010,7 +1026,7 @@ export class Transport {
         throw result.err
       }
       failures.push(result.err)
-      recordCandidateFailure(result.candidate)
+      recordCandidateFailure(result.candidate, scopeFor(result.candidate))
       if (plan) this.reportFailure(plan, clientSessionId, result.candidate, result.err)
       if (next < usable.length) launch(usable[next++])
     }
@@ -1134,6 +1150,8 @@ export class Transport {
   close(): void {
     if (this.statsTimer) globalThis.clearInterval(this.statsTimer)
     this.statsTimer = undefined
+    this.relayCloseListener?.()
+    this.relayCloseListener = null
     const session = this.relaySession
     if (session && this.relaySignaling?.isOpen) {
       try {

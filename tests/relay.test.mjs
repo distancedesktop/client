@@ -74,6 +74,21 @@ test('candidate failure suppression backs off repeatedly failing candidates and 
   assert.equal(candidateSuppressed(candidate), false)
 })
 
+test('candidate failure suppression is scoped to relay and target identity', () => {
+  const candidate = { attempt_id: 'a', path: 'wt-relay', transport: 'wt', url: 'https://relay.example/v1/client/wt' }
+  const relayOneHostA = 'relay:https://relay.example|host:host_a'
+  const relayOneHostB = 'relay:https://relay.example|host:host_b'
+  const relayTwoHostA = 'relay:https://relay-two.example|host:host_a'
+  for (const scope of [relayOneHostA, relayOneHostB, relayTwoHostA]) clearCandidateFailure(candidate, scope)
+  recordCandidateFailure(candidate, relayOneHostA)
+  recordCandidateFailure(candidate, relayOneHostA)
+  assert.equal(candidateSuppressed(candidate, relayOneHostA), true)
+  assert.equal(candidateSuppressed(candidate, relayOneHostB), false)
+  assert.equal(candidateSuppressed(candidate, relayTwoHostA), false)
+  clearCandidateFailure(candidate, relayOneHostA)
+  assert.equal(candidateSuppressed(candidate, relayOneHostA), false)
+})
+
 test('raw v1 pairing session keys round-trip and legacy non-extractable keys do not migrate', async () => {
   const backing = new MemoryIdentityBacking()
   const raw = new Uint8Array(32).fill(9)

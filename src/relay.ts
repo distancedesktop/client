@@ -157,6 +157,10 @@ export class RelaySignaling {
     this.config = config
   }
 
+  get baseUrl(): string {
+    return normalizeRelayBaseUrl(this.config.baseUrl)
+  }
+
   get isOpen(): boolean {
     return this.ws?.readyState === WebSocket.OPEN && this.authenticated
   }
@@ -283,18 +287,18 @@ function writeSuppressions(values: SuppressionMap): void {
   localStorage.setItem(SUPPRESSION_KEY, JSON.stringify(values))
 }
 
-export function candidateKey(candidate: Candidate): string {
-  return `${candidate.path}|${candidate.transport}|${candidate.url ?? ''}`
+export function candidateKey(candidate: Candidate, scope = ''): string {
+  return JSON.stringify([scope, candidate.path, candidate.transport, candidate.url ?? ''])
 }
 
-export function candidateSuppressed(candidate: Candidate, now = Date.now()): boolean {
-  const entry = readSuppressions()[candidateKey(candidate)]
+export function candidateSuppressed(candidate: Candidate, scope = '', now = Date.now()): boolean {
+  const entry = readSuppressions()[candidateKey(candidate, scope)]
   return !!entry && entry.until > now && entry.count >= 2
 }
 
-export function recordCandidateFailure(candidate: Candidate, now = Date.now()): void {
+export function recordCandidateFailure(candidate: Candidate, scope = '', now = Date.now()): void {
   const all = readSuppressions()
-  const key = candidateKey(candidate)
+  const key = candidateKey(candidate, scope)
   const previous = all[key]
   const count = previous && previous.until > now - 60_000 ? previous.count + 1 : 1
   const backoff = Math.min(30_000, 1000 * 2 ** Math.min(count, 5))
@@ -302,9 +306,9 @@ export function recordCandidateFailure(candidate: Candidate, now = Date.now()): 
   writeSuppressions(all)
 }
 
-export function clearCandidateFailure(candidate: Candidate): void {
+export function clearCandidateFailure(candidate: Candidate, scope = ''): void {
   const all = readSuppressions()
-  delete all[candidateKey(candidate)]
+  delete all[candidateKey(candidate, scope)]
   writeSuppressions(all)
 }
 
