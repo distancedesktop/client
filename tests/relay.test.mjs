@@ -136,3 +136,26 @@ test('signaling sends auth as the first message and accepts auth-ok before conne
     globalThis.location = previousLocation
   }
 })
+
+test('changing the relay origin does not carry an untouched token to the new server', async () => {
+  const { relayConfigForSave, saveRelayConfig, loadRelayConfig } = await import('../src/relay.ts')
+  const existing = { baseUrl: 'https://relay-one.example', accessToken: 'old-secret' }
+  assert.deepEqual(
+    relayConfigForSave(existing, { baseUrl: 'https://relay-two.example', accessToken: 'old-secret' }),
+    { baseUrl: 'https://relay-two.example', accessToken: '' }
+  )
+  assert.deepEqual(
+    relayConfigForSave(existing, { baseUrl: 'https://relay-two.example', accessToken: 'new-secret' }),
+    { baseUrl: 'https://relay-two.example', accessToken: 'new-secret' }
+  )
+  assert.deepEqual(
+    relayConfigForSave(existing, { baseUrl: 'https://relay-one.example/', accessToken: 'old-secret' }),
+    { baseUrl: 'https://relay-one.example', accessToken: 'old-secret' }
+  )
+
+  installLocalStorage()
+  saveRelayConfig(existing)
+  saveRelayConfig({ baseUrl: 'https://relay-two.example', accessToken: 'old-secret' })
+  assert.equal(loadRelayConfig().accessToken, '')
+  assert.equal(loadRelayConfig().baseUrl, 'https://relay-two.example')
+})

@@ -60,8 +60,19 @@ export function loadRelayConfig(): RelayConfig {
   }
 }
 
+export function relayConfigForSave(existing: RelayConfig, entered: RelayConfig): RelayConfig {
+  const baseUrl = normalizeRelayBaseUrl(entered.baseUrl)
+  const previousBaseUrl = normalizeRelayBaseUrl(existing.baseUrl)
+  // A relay bearer token is authority for one origin. When the URL changes and
+  // the password field still contains the previous token untouched, do not
+  // carry that credential across to the new server. An intentionally edited
+  // token is preserved, and it can be entered again after the origin change.
+  const carriedOldToken = entered.accessToken === existing.accessToken && baseUrl !== previousBaseUrl
+  return { baseUrl, accessToken: carriedOldToken ? '' : entered.accessToken.trim() }
+}
+
 export function saveRelayConfig(config: RelayConfig): void {
-  const normalized = { baseUrl: normalizeRelayBaseUrl(config.baseUrl), accessToken: config.accessToken.trim() }
+  const normalized = relayConfigForSave(loadRelayConfig(), config)
   localStorage.setItem(RELAY_CONFIG_KEY, JSON.stringify(normalized))
 }
 
