@@ -104,3 +104,10 @@ test('a cancelled WebSocket candidate cannot continue handshaking if it opens la
     globalThis.location = previousLocation
   }
 })
+
+test('structured signaling forbidden codes are terminal failure classifications', async () => {
+  const { classifyFailure } = await import('../src/transport.ts')
+  const { SignalingError } = await import('../src/relay.ts')
+  assert.equal(classifyFailure(new SignalingError('host access requires another account', 'forbidden')), 'forbidden')
+  assert.equal(classifyFailure(new SignalingError('the relay declined this request', 'host-unavailable')), 'transport')
+})

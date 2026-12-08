@@ -21,6 +21,7 @@ import {
 import type { IdentityKeyMaterial } from './pairing/identity'
 import {
   RelaySignaling,
+  SignalingError,
   candidateBudget,
   candidateSuppressed,
   clearCandidateFailure,
@@ -166,7 +167,8 @@ export function wtUrl(host: string, port: number): string {
   return `https://${h}:${port}/wt`
 }
 
-function classifyFailure(err: unknown): FailureClass {
+export function classifyFailure(err: unknown): FailureClass {
+  if (err instanceof SignalingError && err.code === 'forbidden') return 'forbidden'
   if (err instanceof E2EAuthenticationError) return 'e2e-auth'
   const text = err instanceof Error ? err.message : String(err)
   if (/forbidden|denied|unpaired|revoked/i.test(text)) return 'forbidden'
